@@ -4,6 +4,15 @@ const STORAGE_KEYS = {
   PARTNER: 'evijay_partner_session'
 };
 
+export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+export function apiUrl(path) {
+  if (!path || path.startsWith('http://') || path.startsWith('https://') || path.startsWith('data:')) {
+    return path;
+  }
+  return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 export function getStoredSession(portal) {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS[portal]);
@@ -32,7 +41,8 @@ export async function apiRequest(portal, path, { method = 'GET', body = null, sk
     headers.Authorization = `Bearer ${session.access_token}`;
   }
 
-  let res = await fetch(path, {
+  const targetUrl = apiUrl(path);
+  let res = await fetch(targetUrl, {
     method,
     headers,
     body: body !== null ? JSON.stringify(body) : undefined
@@ -40,7 +50,7 @@ export async function apiRequest(portal, path, { method = 'GET', body = null, sk
 
   // Auto-refresh on 401 if refresh_token exists
   if (res.status === 401 && !skipAuth && session?.refresh_token) {
-    const refreshRes = await fetch('/api/auth/refresh', {
+    const refreshRes = await fetch(apiUrl('/api/auth/refresh'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refresh_token: session.refresh_token })
@@ -51,7 +61,7 @@ export async function apiRequest(portal, path, { method = 'GET', body = null, sk
       const updated = { ...session, access_token: refData.access_token };
       saveStoredSession(portal, updated);
       headers.Authorization = `Bearer ${refData.access_token}`;
-      res = await fetch(path, {
+      res = await fetch(targetUrl, {
         method,
         headers,
         body: body !== null ? JSON.stringify(body) : undefined

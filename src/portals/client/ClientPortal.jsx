@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   apiRequest,
+  apiUrl,
   clearStoredSession,
   formatCurrency,
   formatDate,
@@ -107,7 +108,7 @@ export default function ClientPortal({ onSwitchPortal }) {
 
   function triggerDownload(urlPath) {
     const token = getStoredSession('CLIENT')?.access_token;
-    window.open(`${urlPath}?token=${encodeURIComponent(token)}`, '_blank');
+    window.open(`${apiUrl(urlPath)}?token=${encodeURIComponent(token)}`, '_blank');
   }
 
   async function submitClientRequest(e) {
