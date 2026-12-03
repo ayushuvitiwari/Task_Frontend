@@ -1,80 +1,355 @@
-import { useMemo, useState } from 'react';
-import { formatDateTime } from '../lib/api';
-import { GpsFreshnessBadge } from './Badges';
+import { useEffect, useRef, useState } from 'react';
+import { formatDateTime, formatRelativeTime } from '../lib/api';
+
+const CITY_CENTERS = {
+  lucknow: { lat: 26.8467, lng: 80.9462 },
+  gurugram: { lat: 28.4595, lng: 77.0266 },
+  delhi: { lat: 28.6139, lng: 77.2090 },
+  noida: { lat: 28.5355, lng: 77.3910 },
+  kanpur: { lat: 26.4499, lng: 80.3319 },
+  jaipur: { lat: 26.9124, lng: 75.7873 },
+  varanasi: { lat: 25.3176, lng: 82.9739 },
+  agra: { lat: 27.1767, lng: 78.0081 },
+  ghaziabad: { lat: 28.6692, lng: 77.4538 },
+  prayagraj: { lat: 25.4358, lng: 81.8463 }
+};
+
+let googleMapsLoaderPromise = null;
+
+function loadGoogleMapsApi(apiKey) {
+  if (typeof window === 'undefined') return Promise.reject(new Error('No window'));
+  if (window.google?.maps) return Promise.resolve(window.google.maps);
+  if (!apiKey || apiKey === 'your-google-maps-javascript-api-key') {
+    return Promise.reject(new Error('MISSING_API_KEY'));
+  }
+  if (googleMapsLoaderPromise) return googleMapsLoaderPromise;
+
+  googleMapsLoaderPromise = new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[data-evijay-gmaps="true"]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(window.google?.maps));
+      existing.addEventListener('error', () => reject(new Error('GMAPS_LOAD_FAILED')));
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}&v=weekly`;
+    script.async = true;
+    script.defer = true;
+    script.dataset.evijayGmaps = 'true';
+    script.onload = () => {
+      if (window.google?.maps) {
+        resolve(window.google.maps);
+      } else {
+        reject(new Error('GMAPS_LOAD_FAILED'));
+      }
+    };
+    script.onerror = () => reject(new Error('GMAPS_LOAD_FAILED'));
+    document.head.appendChild(script);
+  });
+
+  return googleMapsLoaderPromise;
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function getVehicleCoords(v) {
+  const lat = Number(v.last_gps_lat ?? v.latest_location?.latitude);
+  const lng = Number(v.last_gps_lng ?? v.latest_location?.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return null;
+  return { lat, lng };
+}
+
+function buildInfoWindowHtml(v, gpsDetailLevel) {
+  const status = v.gps_freshness?.status || 'UNAVAILABLE';
+  const badgeBg = status === 'ONLINE' ? '#dcfce7' : status === 'STALE' ? '#fef3c7' : '#f1f5f9';
+  const badgeColor = status === 'ONLINE' ? '#166534' : status === 'STALE' ? '#92400e' : '#475569';
+  const statusLabel = status === 'ONLINE' ? 'LIVE GPS' : status === 'STALE' ? 'STALE GPS' : 'GPS Unavailable';
+  const vehicleNumber = v.registration_number || v.masked_identifier || v.vehicle_code;
+  const catLabel = v.vehicle_category === 'TAXI_CAB' ? 'Taxi / Cab' : 'E-Rickshaw';
+  const spacesText = Array.isArray(v.ad_spaces || v.active_ad_spaces) && (v.ad_spaces || v.active_ad_spaces).length > 0
+    ? (v.ad_spaces || v.active_ad_spaces).join(', ')
+    : '';
+  const coords = getVehicleCoords(v);
+
+  return `
+    <div style="font-family:system-ui,-apple-system,sans-serif;min-width:230px;max-width:290px;color:#0f172a;font-size:12px;line-height:1.45;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+        <strong style="font-size:13px;">${escapeHtml(vehicleNumber)}</strong>
+        <span style="padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700;background:${badgeBg};color:${badgeColor};">${escapeHtml(statusLabel)}</span>
+      </div>
+      <div style="color:#475569;margin-bottom:4px;">Code: <strong>${escapeHtml(v.vehicle_code)}</strong> • ${escapeHtml(catLabel)}</div>
+      ${v.partner_name ? `<div><strong>Driver:</strong> ${escapeHtml(v.partner_name)}</div>` : ''}
+      ${v.partner_mobile ? `<div><strong>Mobile:</strong> ${escapeHtml(v.partner_mobile)}</div>` : ''}
+      <div><strong>Location:</strong> ${escapeHtml(v.operating_zone || 'City Route')}, ${escapeHtml(v.city || '—')}</div>
+      ${gpsDetailLevel !== 'AREA_ONLY' && coords ? `<div style="color:#64748b;font-size:11px;">Coords: ${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}${v.last_gps_speed ? ` • ${Number(v.last_gps_speed).toFixed(0)} km/h` : ''}</div>` : ''}
+      ${v.active_campaign_name ? `<div style="margin-top:4px;"><strong>Active Ad:</strong> ${escapeHtml(v.active_campaign_name)}${v.active_client_name ? ` (${escapeHtml(v.active_client_name)})` : ''}</div>` : ''}
+      ${spacesText ? `<div style="color:#334155;"><strong>Spaces:</strong> ${escapeHtml(spacesText)}</div>` : ''}
+      <div style="margin-top:6px;padding-top:5px;border-top:1px solid #e2e8f0;color:#475569;font-size:11px;">
+        <div><strong>Last Location Update:</strong> ${escapeHtml(v.last_gps_at ? formatDateTime(v.last_gps_at) : 'GPS Unavailable')}</div>
+        <div><strong>Last Active Time:</strong> ${escapeHtml(formatRelativeTime(v.last_gps_at))}</div>
+      </div>
+    </div>
+  `;
+}
 
 /**
- * Interactive offline-safe SVG geo map supporting:
- * 1) Fleet overview mode (multiple vehicle pins with Live/Stale/Unavailable indicators)
- * 2) Route history mode (polyline trail, numbered stops, tracking gaps, and Area-Only privacy circle)
+ * Google Maps Platform Live Vehicle Tracking & Saved Route Map:
+ * 1) Real-time multi-vehicle markers updated automatically via Socket.IO / polling
+ * 2) Clickable markers with InfoWindow (Vehicle Number, Driver, Mobile, Location Details, Last Update & Active Time)
+ * 3) Saved GPS route Polyline & privacy Zone-Only Circle mode (never falls back to another map library)
  */
 export default function RouteMap({
   vehicles = [],
   routePoints = [],
   gaps = [],
   gpsDetailLevel = 'PRECISE',
-  height = 360,
+  cityHint = '',
+  height = 380,
   onSelectVehicle = null,
   selectedVehicleId = null
 }) {
-  const [zoom, setZoom] = useState(1);
-  const [hovered, setHovered] = useState(null);
+  const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+  const containerRef = useRef(null);
+  const mapRef = useRef(null);
+  const overlaysRef = useRef([]);
+  const infoWindowRef = useRef(null);
+  const markersByVehicleIdRef = useRef(new Map());
+  const onSelectRef = useRef(onSelectVehicle);
+  const lastViewKeyRef = useRef('');
+  const [mapsReady, setMapsReady] = useState(Boolean(typeof window !== 'undefined' && window.google?.maps));
+  const [loadError, setLoadError] = useState('');
 
-  const coords = useMemo(() => {
-    const list = [];
-    for (const v of vehicles) {
-      if (v.last_gps_lat !== null && v.last_gps_lat !== undefined && v.last_gps_lng !== null && v.last_gps_lng !== undefined) {
-        list.push({ lat: Number(v.last_gps_lat), lng: Number(v.last_gps_lng) });
+  useEffect(() => {
+    onSelectRef.current = onSelectVehicle;
+  }, [onSelectVehicle]);
+
+  useEffect(() => {
+    if (gpsDetailLevel === 'DISABLED') return undefined;
+    let cancelled = false;
+
+    loadGoogleMapsApi(apiKey)
+      .then(() => {
+        if (!cancelled) {
+          setMapsReady(true);
+          setLoadError('');
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setMapsReady(false);
+          setLoadError(err.message === 'MISSING_API_KEY' ? 'MISSING_API_KEY' : 'GMAPS_LOAD_FAILED');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [apiKey, gpsDetailLevel]);
+
+  // Initialize Google Map once SDK is ready
+  useEffect(() => {
+    if (!mapsReady || gpsDetailLevel === 'DISABLED' || !containerRef.current || mapRef.current) return;
+    const gmaps = window.google.maps;
+    const center = CITY_CENTERS[String(cityHint || '').toLowerCase()] || CITY_CENTERS.lucknow;
+
+    mapRef.current = new gmaps.Map(containerRef.current, {
+      center,
+      zoom: 12,
+      mapTypeControl: false,
+      streetViewControl: false,
+      fullscreenControl: true
+    });
+    infoWindowRef.current = new gmaps.InfoWindow();
+    const markersMap = markersByVehicleIdRef.current;
+
+    return () => {
+      overlaysRef.current.forEach((ov) => ov.setMap(null));
+      overlaysRef.current = [];
+      markersMap.clear();
+      if (infoWindowRef.current) infoWindowRef.current.close();
+      mapRef.current = null;
+    };
+  }, [mapsReady, gpsDetailLevel, cityHint]);
+
+  // Render / refresh markers & routes smoothly
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapsReady || gpsDetailLevel === 'DISABLED') return;
+    const gmaps = window.google.maps;
+
+    overlaysRef.current.forEach((ov) => ov.setMap(null));
+    overlaysRef.current = [];
+    markersByVehicleIdRef.current.clear();
+
+    const bounds = new gmaps.LatLngBounds();
+    let hasBoundsPoints = false;
+
+    if (routePoints.length > 0) {
+      if (gpsDetailLevel === 'AREA_ONLY') {
+        routePoints.forEach((pt) => {
+          const lat = Number(pt.latitude);
+          const lng = Number(pt.longitude);
+          if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+          const circle = new gmaps.Circle({
+            map,
+            center: { lat, lng },
+            radius: 900,
+            strokeColor: '#2563eb',
+            strokeOpacity: 0.8,
+            strokeWeight: 1.5,
+            fillColor: '#2563eb',
+            fillOpacity: 0.12
+          });
+          circle.addListener('click', () => {
+            infoWindowRef.current?.setContent(
+              `<div style="font-size:12px;"><strong>${escapeHtml(pt.area_label || 'Operating Zone')}</strong><br/>${escapeHtml(formatDateTime(pt.recorded_at))}</div>`
+            );
+            infoWindowRef.current?.setPosition({ lat, lng });
+            infoWindowRef.current?.open(map);
+          });
+          overlaysRef.current.push(circle);
+          bounds.extend({ lat, lng });
+          hasBoundsPoints = true;
+        });
+      } else {
+        const pathCoords = routePoints
+          .filter((pt) => Number.isFinite(Number(pt.latitude)) && Number.isFinite(Number(pt.longitude)))
+          .map((pt) => ({ lat: Number(pt.latitude), lng: Number(pt.longitude) }));
+
+        pathCoords.forEach((c) => {
+          bounds.extend(c);
+          hasBoundsPoints = true;
+        });
+
+        if (pathCoords.length > 1) {
+          const poly = new gmaps.Polyline({
+            map,
+            path: pathCoords,
+            geodesic: true,
+            strokeColor: '#2563eb',
+            strokeOpacity: 0.9,
+            strokeWeight: 4
+          });
+          overlaysRef.current.push(poly);
+
+          const startMarker = new gmaps.Marker({
+            map,
+            position: pathCoords[0],
+            title: `Start: ${formatDateTime(routePoints[0].recorded_at)}`,
+            icon: {
+              path: gmaps.SymbolPath.CIRCLE,
+              scale: 6,
+              fillColor: '#0f172a',
+              fillOpacity: 1,
+              strokeColor: '#ffffff',
+              strokeWeight: 2
+            }
+          });
+          overlaysRef.current.push(startMarker);
+
+          const latestPt = routePoints[routePoints.length - 1];
+          const latestMarker = new gmaps.Marker({
+            map,
+            position: pathCoords[pathCoords.length - 1],
+            title: `Current (${Number(latestPt.speed || 0).toFixed(0)} km/h)`,
+            icon: {
+              path: gmaps.SymbolPath.CIRCLE,
+              scale: 8,
+              fillColor: '#16a34a',
+              fillOpacity: 1,
+              strokeColor: '#ffffff',
+              strokeWeight: 2.5
+            }
+          });
+          latestMarker.addListener('click', () => {
+            infoWindowRef.current?.setContent(
+              `<div style="font-size:12px;"><strong>Current Position</strong><br/>Speed: ${Number(latestPt.speed || 0).toFixed(1)} km/h<br/>Updated: ${escapeHtml(formatDateTime(latestPt.recorded_at))}</div>`
+            );
+            infoWindowRef.current?.open(map, latestMarker);
+          });
+          overlaysRef.current.push(latestMarker);
+        }
       }
     }
-    for (const pt of routePoints) {
-      if (pt.latitude !== undefined && pt.longitude !== undefined) {
-        list.push({ lat: Number(pt.latitude), lng: Number(pt.longitude) });
+
+    vehicles.forEach((v) => {
+      const coords = getVehicleCoords(v);
+      if (!coords) return;
+      const vid = String(v.id || v.vehicle_id || v.vehicle_code);
+      bounds.extend(coords);
+      hasBoundsPoints = true;
+
+      if (gpsDetailLevel === 'AREA_ONLY') {
+        const zoneCircle = new gmaps.Circle({
+          map,
+          center: coords,
+          radius: 1000,
+          strokeColor: '#2563eb',
+          strokeOpacity: 0.75,
+          strokeWeight: 1.5,
+          fillColor: '#2563eb',
+          fillOpacity: 0.1
+        });
+        overlaysRef.current.push(zoneCircle);
+      }
+
+      const status = v.gps_freshness?.status || 'UNAVAILABLE';
+      const fillColor = status === 'ONLINE' ? '#16a34a' : status === 'STALE' ? '#d97706' : '#64748b';
+      const isSelected = Boolean(selectedVehicleId) && String(selectedVehicleId) === vid;
+
+      const marker = new gmaps.Marker({
+        map,
+        position: coords,
+        title: `${v.registration_number || v.vehicle_code}${v.partner_name ? ` — ${v.partner_name}` : ''}`,
+        icon: {
+          path: gmaps.SymbolPath.CIRCLE,
+          scale: isSelected ? 11 : 8.5,
+          fillColor,
+          fillOpacity: 1,
+          strokeColor: isSelected ? '#0f172a' : '#ffffff',
+          strokeWeight: isSelected ? 3 : 2
+        },
+        label: {
+          text: String(v.vehicle_code || ''),
+          color: '#0f172a',
+          fontSize: '10px',
+          fontWeight: '700'
+        },
+        zIndex: isSelected ? 100 : status === 'ONLINE' ? 50 : 10
+      });
+
+      marker.addListener('click', () => {
+        infoWindowRef.current?.setContent(buildInfoWindowHtml(v, gpsDetailLevel));
+        infoWindowRef.current?.open(map, marker);
+        if (onSelectRef.current) onSelectRef.current(v);
+      });
+
+      overlaysRef.current.push(marker);
+      markersByVehicleIdRef.current.set(vid, { marker, vehicle: v });
+    });
+
+    const viewKey = `${cityHint}|${vehicles.map((v) => v.id || v.vehicle_id).join(',')}|${routePoints.length > 0 ? 'route' : 'fleet'}`;
+    if (viewKey !== lastViewKeyRef.current) {
+      lastViewKeyRef.current = viewKey;
+      if (hasBoundsPoints) {
+        map.fitBounds(bounds, { top: 40, right: 40, bottom: 40, left: 40 });
+        const listener = gmaps.event.addListenerOnce(map, 'idle', () => {
+          if (map.getZoom() > 15) map.setZoom(15);
+        });
+        void listener;
+      } else if (cityHint && CITY_CENTERS[String(cityHint).toLowerCase()]) {
+        map.setCenter(CITY_CENTERS[String(cityHint).toLowerCase()]);
+        map.setZoom(12);
       }
     }
-    return list;
-  }, [vehicles, routePoints]);
-
-  const bounds = useMemo(() => {
-    if (coords.length === 0) {
-      return { minLat: 26.80, maxLat: 26.90, minLng: 80.89, maxLng: 81.03 };
-    }
-    let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
-    for (const c of coords) {
-      if (c.lat < minLat) minLat = c.lat;
-      if (c.lat > maxLat) maxLat = c.lat;
-      if (c.lng < minLng) minLng = c.lng;
-      if (c.lng > maxLng) maxLng = c.lng;
-    }
-    const padLat = Math.max(0.012, (maxLat - minLat) * 0.22);
-    const padLng = Math.max(0.012, (maxLng - minLng) * 0.22);
-    return {
-      minLat: minLat - padLat,
-      maxLat: maxLat + padLat,
-      minLng: minLng - padLng,
-      maxLng: maxLng + padLng
-    };
-  }, [coords]);
-
-  const width = 760;
-  const mapH = 400;
-
-  function project(lat, lng) {
-    const xRatio = (lng - bounds.minLng) / (bounds.maxLng - bounds.minLng || 0.01);
-    const yRatio = 1 - (lat - bounds.minLat) / (bounds.maxLat - bounds.minLat || 0.01);
-    const cx = width / 2;
-    const cy = mapH / 2;
-    return {
-      x: cx + (xRatio * width - cx) * zoom,
-      y: cy + (yRatio * mapH - cy) * zoom
-    };
-  }
-
-  const routeSvgPoints = routePoints.map((pt) => {
-    const p = project(Number(pt.latitude), Number(pt.longitude));
-    return { ...pt, x: p.x, y: p.y };
-  });
-
-  const polylineStr = routeSvgPoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  }, [vehicles, routePoints, gpsDetailLevel, selectedVehicleId, cityHint, mapsReady]);
 
   if (gpsDetailLevel === 'DISABLED') {
     return (
@@ -99,179 +374,122 @@ export default function RouteMap({
     );
   }
 
+  const unavailableVehicles = vehicles.filter((v) => {
+    const status = v.gps_freshness?.status || 'UNAVAILABLE';
+    return status === 'UNAVAILABLE' || !getVehicleCoords(v);
+  });
+
   return (
-    <div style={{ position: 'relative', borderRadius: 12, overflow: 'hidden', border: '1px solid #cbd5e1', background: '#e8eef5' }}>
+    <div style={{ position: 'relative', borderRadius: 12, overflow: 'hidden', border: '1px solid #cbd5e1', background: '#f1f5f9' }}>
       <div style={{
-        position: 'absolute',
-        top: 10,
-        left: 10,
-        zIndex: 4,
-        background: 'rgba(255,255,255,0.94)',
-        padding: '6px 10px',
-        borderRadius: 8,
+        padding: '7px 12px',
+        background: '#ffffff',
+        borderBottom: '1px solid #e2e8f0',
         fontSize: 11,
         fontWeight: 600,
-        boxShadow: '0 2px 6px rgba(0,0,0,0.08)',
         display: 'flex',
-        gap: 10,
+        justifyContent: 'space-between',
         alignItems: 'center',
-        flexWrap: 'wrap'
+        flexWrap: 'wrap',
+        gap: 10
       }}>
-        <span style={{ color: '#15803d' }}>● Live GPS</span>
-        <span style={{ color: '#b45309' }}>● Stale GPS</span>
-        <span style={{ color: '#475569' }}>● Unavailable</span>
-        {gpsDetailLevel === 'AREA_ONLY' && (
-          <span className="badge badge-blue">Zone-Only Privacy Mode</span>
-        )}
-      </div>
-
-      <div style={{ position: 'absolute', top: 10, right: 10, zIndex: 4, display: 'flex', gap: 4 }}>
-        <button type="button" className="btn btn-sm" onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.25).toFixed(2))))}>+</button>
-        <button type="button" className="btn btn-sm" onClick={() => setZoom((z) => Math.max(0.75, Number((z - 0.25).toFixed(2))))}>-</button>
-        <button type="button" className="btn btn-sm" onClick={() => setZoom(1)}>Reset</button>
-      </div>
-
-      <svg viewBox={`0 0 ${width} ${mapH}`} style={{ width: '100%', height, display: 'block', background: '#eef3f8' }}>
-        <defs>
-          <pattern id="cityGrid" width="40" height="40" patternUnits="userSpaceOnUse">
-            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#dbe4ee" strokeWidth="1" />
-          </pattern>
-        </defs>
-        <rect width={width} height={mapH} fill="url(#cityGrid)" />
-
-        {/* Subtle arterial road aesthetics */}
-        <path d={`M 0 ${mapH * 0.52} Q ${width * 0.45} ${mapH * 0.42}, ${width} ${mapH * 0.55}`} fill="none" stroke="#cbd5e1" strokeWidth="7" strokeLinecap="round" />
-        <path d={`M ${width * 0.38} 0 Q ${width * 0.42} ${mapH * 0.5}, ${width * 0.52} ${mapH}`} fill="none" stroke="#cbd5e1" strokeWidth="6" strokeLinecap="round" />
-
-        {/* Route polyline */}
-        {routeSvgPoints.length > 1 && gpsDetailLevel !== 'AREA_ONLY' && (
-          <polyline
-            fill="none"
-            stroke="#2563eb"
-            strokeWidth="4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            points={polylineStr}
-          />
-        )}
-
-        {/* Route waypoints or Area-Only Privacy Zones */}
-        {routeSvgPoints.map((pt, idx) => {
-          if (gpsDetailLevel === 'AREA_ONLY') {
-            return (
-              <g key={pt.id || idx}>
-                <circle cx={pt.x} cy={pt.y} r="36" fill="rgba(37, 99, 235, 0.14)" stroke="#2563eb" strokeDasharray="4 4" />
-                <text x={pt.x} y={pt.y + 4} textAnchor="middle" fontSize="10" fontWeight="700" fill="#1e40af">
-                  {pt.area_label || 'Zone'}
-                </text>
-              </g>
-            );
-          }
-          const isStart = idx === 0;
-          const isEnd = idx === routeSvgPoints.length - 1;
-          return (
-            <g
-              key={pt.id || idx}
-              style={{ cursor: 'pointer' }}
-              onMouseEnter={() => setHovered({ type: 'point', data: pt, idx })}
-              onMouseLeave={() => setHovered(null)}
-            >
-              <circle
-                cx={pt.x}
-                cy={pt.y}
-                r={isEnd ? 8 : isStart ? 7 : 5}
-                fill={isEnd ? '#16a34a' : isStart ? '#0f172a' : '#2563eb'}
-                stroke="#ffffff"
-                strokeWidth="2"
-              />
-              {(isStart || isEnd) && (
-                <text x={pt.x} y={pt.y - 12} textAnchor="middle" fontSize="10" fontWeight="700" fill="#0f172a">
-                  {isEnd ? 'Latest' : 'Start'}
-                </text>
-              )}
-            </g>
-          );
-        })}
-
-        {/* Fleet vehicle pins */}
-        {vehicles.map((v) => {
-          if (v.last_gps_lat === null || v.last_gps_lat === undefined) return null;
-          const { x, y } = project(Number(v.last_gps_lat), Number(v.last_gps_lng));
-          const status = v.gps_freshness?.status || 'UNAVAILABLE';
-          const color = status === 'ONLINE' ? '#16a34a' : status === 'STALE' ? '#d97706' : '#64748b';
-          const isSelected = selectedVehicleId && Number(selectedVehicleId) === Number(v.id);
-
-          return (
-            <g
-              key={v.id}
-              style={{ cursor: 'pointer' }}
-              onClick={() => onSelectVehicle && onSelectVehicle(v)}
-              onMouseEnter={() => setHovered({ type: 'vehicle', data: v })}
-              onMouseLeave={() => setHovered(null)}
-            >
-              {status === 'ONLINE' && (
-                <circle cx={x} cy={y} r="14" fill="rgba(22, 163, 74, 0.2)" />
-              )}
-              <circle
-                cx={x}
-                cy={y}
-                r={isSelected ? 10 : 7.5}
-                fill={color}
-                stroke={isSelected ? '#0f172a' : '#ffffff'}
-                strokeWidth={isSelected ? 3 : 2}
-              />
-              <text x={x} y={y + 18} textAnchor="middle" fontSize="10" fontWeight="700" fill="#1e293b">
-                {v.vehicle_code}
-              </text>
-            </g>
-          );
-        })}
-
-        {coords.length === 0 && (
-          <text x={width / 2} y={mapH / 2} textAnchor="middle" fill="#64748b" fontSize="14" fontWeight="600">
-            No GPS coordinates recorded for this selection yet
-          </text>
-        )}
-      </svg>
-
-      {hovered && (
-        <div style={{
-          position: 'absolute',
-          bottom: 10,
-          left: 10,
-          right: 10,
-          background: 'rgba(15, 23, 42, 0.94)',
-          color: '#fff',
-          padding: '10px 14px',
-          borderRadius: 10,
-          fontSize: 12,
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: 8
-        }}>
-          {hovered.type === 'vehicle' ? (
-            <>
-              <div>
-                <strong>{hovered.data.vehicle_code}</strong> • {hovered.data.operating_zone || hovered.data.city}
-                {hovered.data.active_campaign_name ? ` • Ad: ${hovered.data.active_campaign_name}` : ' • No Active Ad'}
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <GpsFreshnessBadge freshness={hovered.data.gps_freshness} />
-                <span>Last: {formatDateTime(hovered.data.last_gps_at)}</span>
-              </div>
-            </>
-          ) : (
-            <>
-              <div>
-                <strong>Stop #{hovered.idx + 1}</strong> • {hovered.data.area_label || 'Route point'} ({hovered.data.latitude}, {hovered.data.longitude})
-              </div>
-              <div>
-                Speed: {hovered.data.speed ?? 0} km/h • {formatDateTime(hovered.data.recorded_at)}
-              </div>
-            </>
+        <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span style={{ color: '#15803d' }}>● Live GPS ({vehicles.filter((v) => v.gps_freshness?.status === 'ONLINE').length})</span>
+          <span style={{ color: '#b45309' }}>● Stale ({vehicles.filter((v) => v.gps_freshness?.status === 'STALE').length})</span>
+          <span style={{ color: '#475569' }}>● Unavailable ({unavailableVehicles.length})</span>
+          {routePoints.length > 1 && gpsDetailLevel !== 'AREA_ONLY' && (
+            <span style={{ color: '#2563eb' }}>━ Saved Route Path ({routePoints.length} pts)</span>
           )}
+          {gpsDetailLevel === 'AREA_ONLY' && (
+            <span className="badge badge-blue">Zone-Only Privacy Mode</span>
+          )}
+        </div>
+        <span style={{ color: '#1d4ed8', fontWeight: 700 }}>Google Maps Platform</span>
+      </div>
+
+      {loadError ? (
+        <div style={{ minHeight: height, padding: 16, background: '#f8fafc', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{
+            padding: '10px 14px',
+            borderRadius: 10,
+            border: '1px solid #bfdbfe',
+            background: '#eff6ff',
+            color: '#1e3a8a',
+            fontSize: 12.5
+          }}>
+            <strong>
+              {loadError === 'MISSING_API_KEY'
+                ? 'Google Maps API Key Required (VITE_GOOGLE_MAPS_API_KEY)'
+                : 'Google Maps JavaScript API could not load (check API key or network)'}
+            </strong>
+            <div style={{ marginTop: 4, color: '#334155' }}>
+              Set <code>VITE_GOOGLE_MAPS_API_KEY</code> in <code>Frontend/.env</code> with HTTP referrer restrictions enabled in Google Cloud Console. Live Socket.IO vehicle telemetry below continues updating automatically:
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))', gap: 10 }}>
+            {vehicles.length === 0 ? (
+              <div className="empty-state" style={{ gridColumn: '1 / -1' }}>No vehicles match the current map filters.</div>
+            ) : (
+              vehicles.map((v) => {
+                const status = v.gps_freshness?.status || 'UNAVAILABLE';
+                const coords = getVehicleCoords(v);
+                const badgeClass = status === 'ONLINE' ? 'badge-green' : status === 'STALE' ? 'badge-amber' : 'badge-gray';
+                const isSelected = Boolean(selectedVehicleId) && String(selectedVehicleId) === String(v.id || v.vehicle_id);
+                return (
+                  <div
+                    key={v.id || v.vehicle_id || v.vehicle_code}
+                    onClick={() => onSelectVehicle && onSelectVehicle(v)}
+                    style={{
+                      background: '#ffffff',
+                      border: `1px solid ${isSelected ? '#0f172a' : '#e2e8f0'}`,
+                      borderRadius: 10,
+                      padding: '10px 12px',
+                      cursor: onSelectVehicle ? 'pointer' : 'default',
+                      fontSize: 12
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <strong>{v.registration_number || v.masked_identifier || v.vehicle_code}</strong>
+                      <span className={`badge ${badgeClass}`}>{status === 'ONLINE' ? 'LIVE' : status}</span>
+                    </div>
+                    <div style={{ color: '#475569', marginTop: 3 }}>
+                      {v.vehicle_code} • {v.vehicle_category === 'TAXI_CAB' ? 'Taxi / Cab' : 'E-Rickshaw'}
+                    </div>
+                    {v.partner_name && (
+                      <div style={{ marginTop: 4 }}>
+                        Driver: <strong>{v.partner_name}</strong>{v.partner_mobile ? ` (${v.partner_mobile})` : ''}
+                      </div>
+                    )}
+                    <div style={{ color: '#475569', marginTop: 2 }}>
+                      {v.operating_zone || 'City Route'}, {v.city || '—'}
+                      {gpsDetailLevel !== 'AREA_ONLY' && coords ? ` (${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)})` : ''}
+                    </div>
+                    <div style={{ marginTop: 5, fontSize: 11, color: '#64748b' }}>
+                      Update: {v.last_gps_at ? formatDateTime(v.last_gps_at) : 'GPS Unavailable'} • {formatRelativeTime(v.last_gps_at)}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : (
+        <div ref={containerRef} style={{ width: '100%', height }} />
+      )}
+
+      {unavailableVehicles.length > 0 && !loadError && (
+        <div style={{ background: '#f8fafc', borderTop: '1px solid #e2e8f0', padding: '8px 12px', fontSize: 11.5, color: '#475569' }}>
+          <strong>GPS Unavailable / Offline ({unavailableVehicles.length}):</strong>{' '}
+          {unavailableVehicles.slice(0, 6).map((v, i) => (
+            <span key={v.id || v.vehicle_id || i}>
+              {i > 0 ? ' • ' : ''}
+              {v.registration_number || v.masked_identifier || v.vehicle_code}
+              {v.partner_name ? ` (${v.partner_name})` : ''}
+              {' '}— {formatRelativeTime(v.last_gps_at)}
+            </span>
+          ))}
+          {unavailableVehicles.length > 6 ? ` +${unavailableVehicles.length - 6} more` : ''}
         </div>
       )}
 

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiRequest, formatCurrency, formatDate } from '../../lib/api';
+import { createPortalSocket } from '../../lib/socket';
 import { GpsFreshnessBadge } from '../../components/Badges';
 import RouteMap from '../../components/RouteMap';
 
 export default function AdminOverview({ onNavigate }) {
   const [overview, setOverview] = useState(null);
   const [vehicles, setVehicles] = useState([]);
+  const [cityFilter, setCityFilter] = useState('');
   const [selectedVehicle, setSelectedVehicle] = useState(null);
   const [error, setError] = useState('');
 
@@ -39,10 +41,51 @@ export default function AdminOverview({ onNavigate }) {
     return () => { active = false; };
   }, []);
 
+  useEffect(() => {
+    const socket = createPortalSocket('ADMIN');
+    if (!socket) return undefined;
+    const onLoc = (payload) => {
+      if (!payload?.vehicle_id) return;
+      setVehicles((prev) =>
+        prev.map((v) =>
+          String(v.id) === String(payload.vehicle_id)
+            ? {
+                ...v,
+                last_gps_lat: payload.last_gps_lat,
+                last_gps_lng: payload.last_gps_lng,
+                last_gps_speed: payload.last_gps_speed,
+                last_gps_accuracy: payload.last_gps_accuracy,
+                last_gps_at: payload.last_gps_at,
+                gps_freshness: payload.gps_freshness
+              }
+            : v
+        )
+      );
+    };
+    socket.on('vehicle:location', onLoc);
+    return () => {
+      socket.off('vehicle:location', onLoc);
+      socket.disconnect();
+    };
+  }, []);
+
   if (error) return <div className="alert-banner alert-error">{error}</div>;
   if (!overview) return <div className="card">Loading platform overview...</div>;
 
   const { clients, partners, vehicles: vs, campaigns, financials, alerts } = overview;
+
+  const cityPreset = ['Lucknow', 'Gurugram', 'Delhi', 'Noida', 'Kanpur', 'Jaipur', 'Varanasi', 'Agra', 'Ghaziabad', 'Prayagraj'];
+  const cityMap = new Map();
+  for (const name of cityPreset) cityMap.set(name.toLowerCase(), { label: name, count: 0 });
+  for (const v of vehicles) {
+    const c = String(v.city || '').trim();
+    if (!c) continue;
+    const key = c.toLowerCase();
+    if (cityMap.has(key)) cityMap.get(key).count += 1;
+    else cityMap.set(key, { label: c, count: 1 });
+  }
+  const cityOptions = Array.from(cityMap.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  const filteredMapVehicles = vehicles.filter((v) => !cityFilter || String(v.city || '').trim().toLowerCase() === cityFilter.toLowerCase());
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -147,14 +190,23 @@ export default function AdminOverview({ onNavigate }) {
         </div>
 
         <div className="card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <h3 className="card-title" style={{ margin: 0 }}>Live Fleet GPS Map ({vehicles.length} Vehicles)</h3>
-            {selectedVehicle && (
-              <GpsFreshnessBadge freshness={selectedVehicle.gps_freshness} />
-            )}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+            <h3 className="card-title" style={{ margin: 0 }}>Live Fleet GPS Map ({filteredMapVehicles.length} Vehicles)</h3>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <select className="select" style={{ width: 'auto', padding: '5px 10px', fontSize: 12 }} value={cityFilter} onChange={(e) => { setCityFilter(e.target.value); setSelectedVehicle(null); }}>
+                <option value="">All Cities ({vehicles.length})</option>
+                {cityOptions.map((ct) => (
+                  <option key={ct.label} value={ct.label}>{ct.label} ({ct.count})</option>
+                ))}
+              </select>
+              {selectedVehicle && (
+                <GpsFreshnessBadge freshness={selectedVehicle.gps_freshness} />
+              )}
+            </div>
           </div>
           <RouteMap
-            vehicles={vehicles}
+            vehicles={filteredMapVehicles}
+            cityHint={cityFilter}
             height={320}
             selectedVehicleId={selectedVehicle?.id}
             onSelectVehicle={(v) => setSelectedVehicle(v)}

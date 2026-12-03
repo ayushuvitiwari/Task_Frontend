@@ -29,6 +29,7 @@ export function AssignmentStatusBadge({ status }) {
     PAUSED: ['badge-amber', 'PAUSED'],
     STOPPED: ['badge-red', 'STOPPED'],
     COMPLETED: ['badge-blue', 'COMPLETED'],
+    EXPIRED: ['badge-slate', 'EXPIRED'],
     REPLACED: ['badge-slate', 'REPLACED'],
     NONE: ['badge-slate', 'NO AD'],
     NO_AD: ['badge-slate', 'NO AD']

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   apiRequest,
   clearStoredSession,
@@ -27,6 +27,7 @@ export default function PartnerPortal({ onSwitchPortal }) {
     mobile: '',
     city: 'Lucknow',
     operating_zone: '',
+    vehicle_category: 'E_RICKSHAW',
     registration_number: '',
     payout_method: 'UPI',
     upi_id: '',
@@ -48,8 +49,21 @@ export default function PartnerPortal({ onSwitchPortal }) {
   const [ticketForm, setTicketForm] = useState({ category: 'DAMAGED_COVER', subject: '', description: '' });
   const [gpsQueue, setGpsQueue] = useState([]);
   const [offlineSim, setOfflineSim] = useState(false);
+  const [liveMode, setLiveMode] = useState('off'); // off | real | sim
+  const [liveTelemetry, setLiveTelemetry] = useState(null);
+  const [pointsSavedCount, setPointsSavedCount] = useState(0);
   const [msg, setMsg] = useState('');
   const [error, setError] = useState('');
+  const [withdrawForm, setWithdrawForm] = useState({ amount: '', payout_method: 'UPI', notes: '' });
+  const [submittingWithdraw, setSubmittingWithdraw] = useState(false);
+
+  const gpsQueueRef = useRef([]);
+  const offlineSimRef = useRef(false);
+  const lastSentAtRef = useRef(0);
+  const simCursorRef = useRef(null);
+
+  useEffect(() => { gpsQueueRef.current = gpsQueue; }, [gpsQueue]);
+  useEffect(() => { offlineSimRef.current = offlineSim; }, [offlineSim]);
 
   const loadPartnerData = useCallback(async () => {
     if (!session) return;
@@ -147,7 +161,103 @@ export default function PartnerPortal({ onSwitchPortal }) {
     }
   }
 
+  const intervalSeconds = Math.max(1, Number(profileData?.gps_config?.interval_seconds || 30));
+  const areaLabel = profileData?.vehicle?.operating_zone || profileData?.partner?.city || 'Lucknow';
+
+  const uploadSingleOrQueuedPoint = useCallback(async (point) => {
+    setLiveTelemetry({
+      lat: point.latitude,
+      lng: point.longitude,
+      speed: point.speed,
+      accuracy: point.accuracy,
+      recorded_at: point.recorded_at
+    });
+
+    if (offlineSimRef.current || !navigator.onLine) {
+      setGpsQueue((q) => [...q, point]);
+      return;
+    }
+
+    try {
+      const allPoints = [...gpsQueueRef.current, point];
+      const res = await apiRequest('PARTNER', '/api/partner/gps', {
+        method: 'POST',
+        body: { points: allPoints }
+      });
+      setGpsQueue([]);
+      setPointsSavedCount((c) => c + (res.uploaded_count || 1));
+    } catch (err) {
+      setGpsQueue((q) => [...q, point]);
+      setError(err.message);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!session || liveMode === 'off') return;
+    if (!profileData?.partner?.gps_consent_given) return;
+
+    const minMs = intervalSeconds * 1000;
+
+    if (liveMode === 'real') {
+      if (!navigator.geolocation) {
+        return;
+      }
+      const watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const now = Date.now();
+          if (now - lastSentAtRef.current < minMs - 150) return;
+          lastSentAtRef.current = now;
+          const speedKmh = pos.coords.speed !== null && pos.coords.speed !== undefined
+            ? Number((pos.coords.speed * 3.6).toFixed(1))
+            : 0;
+          uploadSingleOrQueuedPoint({
+            latitude: Number(pos.coords.latitude.toFixed(6)),
+            longitude: Number(pos.coords.longitude.toFixed(6)),
+            accuracy: Math.round(pos.coords.accuracy || 10),
+            speed: speedKmh,
+            heading: pos.coords.heading ?? null,
+            area_label: areaLabel,
+            recorded_at: new Date().toISOString()
+          });
+        },
+        (geoErr) => {
+          setError(`Mobile GPS error: ${geoErr.message}`);
+          setLiveMode('off');
+        },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+      );
+      return () => navigator.geolocation.clearWatch(watchId);
+    }
+
+    if (liveMode === 'sim') {
+      if (!simCursorRef.current) {
+        simCursorRef.current = {
+          lat: profileData?.vehicle?.last_gps_lat || 26.8467,
+          lng: profileData?.vehicle?.last_gps_lng || 80.9462,
+          angle: 0.4
+        };
+      }
+      const timer = setInterval(() => {
+        const cur = simCursorRef.current;
+        cur.angle += (Math.random() - 0.45) * 0.25;
+        const stepDeg = 0.00018;
+        cur.lat = Number((cur.lat + Math.cos(cur.angle) * stepDeg).toFixed(6));
+        cur.lng = Number((cur.lng + Math.sin(cur.angle) * stepDeg).toFixed(6));
+        uploadSingleOrQueuedPoint({
+          latitude: cur.lat,
+          longitude: cur.lng,
+          accuracy: 6,
+          speed: Math.round(14 + Math.random() * 8),
+          area_label: areaLabel,
+          recorded_at: new Date().toISOString()
+        });
+      }, minMs);
+      return () => clearInterval(timer);
+    }
+  }, [session, liveMode, intervalSeconds, areaLabel, profileData?.partner?.gps_consent_given, profileData?.vehicle?.last_gps_lat, profileData?.vehicle?.last_gps_lng, uploadSingleOrQueuedPoint]);
+
   async function handleLogout() {
+    setLiveMode('off');
     try { await apiRequest('PARTNER', '/api/auth/logout', { method: 'POST' }); } catch { /* ignore */ }
     clearStoredSession('PARTNER');
     setSession(null);
@@ -279,6 +389,38 @@ export default function PartnerPortal({ onSwitchPortal }) {
     }
   }
 
+  async function handleRequestWithdrawal(e) {
+    e.preventDefault();
+    if (submittingWithdraw) return;
+    setError('');
+    setMsg('');
+    const amt = Number(withdrawForm.amount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setError('Enter a valid withdrawal amount greater than ₹0.');
+      return;
+    }
+    setSubmittingWithdraw(true);
+    try {
+      const key = `WDR-${Date.now()}-${amt}`;
+      const res = await apiRequest('PARTNER', '/api/partner/withdrawals', {
+        method: 'POST',
+        body: {
+          amount: amt,
+          payout_method: withdrawForm.payout_method,
+          notes: withdrawForm.notes,
+          idempotency_key: key
+        }
+      });
+      setMsg(`Withdrawal request ${res.withdrawal.withdrawal_code} submitted for ${formatCurrency(res.withdrawal.amount)}.`);
+      setWithdrawForm({ amount: '', payout_method: profileData?.partner?.payout_method || 'UPI', notes: '' });
+      loadPartnerData();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSubmittingWithdraw(false);
+    }
+  }
+
   if (!session) {
     return (
       <div className="partner-device-wrap">
@@ -328,7 +470,14 @@ export default function PartnerPortal({ onSwitchPortal }) {
                 <form onSubmit={handleRegister}>
                   <div className="field"><label>Driver / Owner Full Name *</label><input className="input" required value={regForm.full_name} onChange={(e) => setRegForm({ ...regForm, full_name: e.target.value })} /></div>
                   <div className="field"><label>Mobile Number *</label><input className="input" required value={regForm.mobile} onChange={(e) => setRegForm({ ...regForm, mobile: e.target.value })} /></div>
-                  <div className="field"><label>E-Rickshaw Registration No *</label><input className="input" required value={regForm.registration_number} onChange={(e) => setRegForm({ ...regForm, registration_number: e.target.value })} placeholder="UP32ER7788" /></div>
+                  <div className="field">
+                    <label>Vehicle Category *</label>
+                    <select className="select" value={regForm.vehicle_category} onChange={(e) => setRegForm({ ...regForm, vehicle_category: e.target.value })}>
+                      <option value="E_RICKSHAW">E-Rickshaw</option>
+                      <option value="TAXI_CAB">Taxi / Cab</option>
+                    </select>
+                  </div>
+                  <div className="field"><label>Vehicle Registration No *</label><input className="input" required value={regForm.registration_number} onChange={(e) => setRegForm({ ...regForm, registration_number: e.target.value })} placeholder="UP32ER7788" /></div>
                   <div className="grid-2">
                     <div className="field"><label>City *</label><input className="input" required value={regForm.city} onChange={(e) => setRegForm({ ...regForm, city: e.target.value })} /></div>
                     <div className="field"><label>Operating Area</label><input className="input" value={regForm.operating_zone} onChange={(e) => setRegForm({ ...regForm, operating_zone: e.target.value })} /></div>
@@ -403,7 +552,14 @@ export default function PartnerPortal({ onSwitchPortal }) {
                   <div style={{ fontWeight: 800, fontSize: 16 }}>{currentAd.brand_name || currentAd.client_name}</div>
                   <div style={{ fontSize: 13, fontWeight: 600, color: '#334155', marginBottom: 6 }}>{currentAd.campaign_name}</div>
                   <div style={{ fontSize: 12, color: '#475569' }}>Creative: {currentAd.creative_title}</div>
-                  <div style={{ fontSize: 12, color: '#475569', marginTop: 4 }}>
+                  {Array.isArray(currentAd.ad_spaces) && currentAd.ad_spaces.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                      {currentAd.ad_spaces.map((sp) => (
+                        <span key={sp} className="badge badge-blue" style={{ fontSize: 10 }}>{sp}</span>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ fontSize: 12, color: '#475569', marginTop: 6 }}>
                     Dates: {formatDate(currentAd.start_at)} → {formatDate(currentAd.planned_end_at)}
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 10, paddingTop: 10, borderTop: '1px solid #bbf7d0', fontSize: 13 }}>
@@ -464,39 +620,136 @@ export default function PartnerPortal({ onSwitchPortal }) {
           {tab === 'earnings' && earningsData && summary && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="grid-2" style={{ gap: 10 }}>
-                <div className="stat-card" style={{ padding: 12 }}>
-                  <div className="stat-label">Pending Payout</div>
-                  <div className="stat-value" style={{ fontSize: 20, color: '#b45309' }}>{formatCurrency(summary.pending_amount)}</div>
+                <div className="stat-card" style={{ padding: 12, borderLeft: '4px solid #0f172a' }}>
+                  <div className="stat-label">Total Earnings</div>
+                  <div className="stat-value" style={{ fontSize: 20 }}>{formatCurrency(summary.total_earnings ?? summary.gross_earned)}</div>
+                  <div className="stat-sub">Completed days earned</div>
+                </div>
+                <div className="stat-card" style={{ padding: 12, borderLeft: '4px solid #16a34a' }}>
+                  <div className="stat-label">Available Balance</div>
+                  <div className="stat-value" style={{ fontSize: 20, color: '#15803d' }}>{formatCurrency(summary.available_balance)}</div>
+                  <div className="stat-sub">Ready to withdraw</div>
                 </div>
                 <div className="stat-card" style={{ padding: 12 }}>
-                  <div className="stat-label">Paid Out</div>
-                  <div className="stat-value" style={{ fontSize: 20, color: '#15803d' }}>{formatCurrency(summary.paid_amount)}</div>
+                  <div className="stat-label">Withdrawn Amount</div>
+                  <div className="stat-value" style={{ fontSize: 18 }}>{formatCurrency(summary.withdrawn_amount ?? summary.paid_amount)}</div>
                 </div>
                 <div className="stat-card" style={{ padding: 12 }}>
-                  <div className="stat-label">This Month</div>
-                  <div className="stat-value" style={{ fontSize: 18 }}>{formatCurrency(summary.monthly_earned)}</div>
+                  <div className="stat-label">Pending Withdrawal</div>
+                  <div className="stat-value" style={{ fontSize: 18, color: '#b45309' }}>{formatCurrency(summary.pending_withdrawal)}</div>
                 </div>
                 <div className="stat-card" style={{ padding: 12 }}>
-                  <div className="stat-label">Lifetime ({summary.total_eligible_days}d)</div>
-                  <div className="stat-value" style={{ fontSize: 18 }}>{formatCurrency(summary.gross_earned)}</div>
+                  <div className="stat-label">Future Earning</div>
+                  <div className="stat-value" style={{ fontSize: 18, color: '#475569' }}>{formatCurrency(summary.future_earning)}</div>
+                  <div className="stat-sub">Not withdrawable until days complete</div>
+                </div>
+                <div className="stat-card" style={{ padding: 12 }}>
+                  <div className="stat-label">Active Ads & Validity</div>
+                  <div className="stat-value" style={{ fontSize: 18 }}>{summary.active_advertisements ?? 0} Active</div>
+                  <div className="stat-sub">
+                    {summary.completed_days ?? 0}d done · {summary.remaining_days ?? 0}d left (of {summary.total_valid_days ?? 0}d)
+                  </div>
                 </div>
               </div>
 
-              {earningsData.current_ad_earning && (
-                <div className="card" style={{ padding: 12 }}>
-                  <div style={{ fontSize: 12, fontWeight: 700, color: '#475569' }}>Current Ad Earnings</div>
-                  <div style={{ fontWeight: 700 }}>{earningsData.current_ad_earning.campaign_name}</div>
-                  <div style={{ fontSize: 12 }}>
-                    Rate: ₹{earningsData.current_ad_earning.partner_daily_rate}/day · Eligible Days: {earningsData.current_ad_earning.eligible_days} ·{' '}
-                    <strong>{formatCurrency(earningsData.current_ad_earning.earned_amount)}</strong>
-                  </div>
+              {/* Withdrawal Request Card */}
+              <div className="card" style={{ padding: 12, border: '1px solid #cbd5e1' }}>
+                <h4 className="card-title" style={{ marginBottom: 6 }}>Withdraw to Bank / UPI</h4>
+                <div style={{ fontSize: 11.5, color: '#475569', marginBottom: 10 }}>
+                  Registered Payout Account: <strong>{profileData?.partner?.payout_masked || 'Default Payout'}</strong> ·{' '}
+                  Max Withdrawable: <strong style={{ color: '#15803d' }}>{formatCurrency(summary.available_balance)}</strong>
                 </div>
-              )}
+                <form onSubmit={handleRequestWithdrawal}>
+                  <div className="grid-2" style={{ gap: 8 }}>
+                    <div className="field" style={{ marginBottom: 8 }}>
+                      <label>Amount (₹)</label>
+                      <input
+                        className="input"
+                        type="number"
+                        min="1"
+                        max={Math.max(0, Number(summary.available_balance || 0))}
+                        step="1"
+                        required
+                        placeholder="Enter amount"
+                        value={withdrawForm.amount}
+                        onChange={(e) => setWithdrawForm({ ...withdrawForm, amount: e.target.value })}
+                      />
+                    </div>
+                    <div className="field" style={{ marginBottom: 8 }}>
+                      <label>Method</label>
+                      <select className="select" value={withdrawForm.payout_method} onChange={(e) => setWithdrawForm({ ...withdrawForm, payout_method: e.target.value })}>
+                        <option value="UPI">UPI</option>
+                        <option value="BANK">Registered Bank Account</option>
+                      </select>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    className="btn btn-success btn-sm"
+                    style={{ width: '100%' }}
+                    disabled={submittingWithdraw || Number(summary.available_balance || 0) <= 0}
+                  >
+                    {submittingWithdraw ? 'Submitting Request...' : `Request Withdrawal`}
+                  </button>
+                </form>
+              </div>
+
+              {/* Advertisement-wise Earning Breakdown */}
+              <div className="card" style={{ padding: 12 }}>
+                <h4 className="card-title" style={{ marginBottom: 8 }}>Advertisement-Wise Earnings ({(summary.ad_wise_earnings || []).length})</h4>
+                {(summary.ad_wise_earnings || []).length === 0 ? (
+                  <div style={{ fontSize: 12, color: '#64748b' }}>No advertisements assigned yet.</div>
+                ) : (
+                  (summary.ad_wise_earnings || []).map((ad) => (
+                    <div key={ad.assignment_id} style={{ padding: '8px 0', borderBottom: '1px solid #f1f5f9', fontSize: 12 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong>{ad.shop_name || ad.campaign_name}</strong>
+                        <AssignmentStatusBadge status={ad.status} />
+                      </div>
+                      <div style={{ color: '#475569' }}>
+                        {ad.campaign_name} · {ad.assignment_code} · ₹{ad.driver_payment_per_day}/day
+                      </div>
+                      {Array.isArray(ad.ad_spaces) && ad.ad_spaces.length > 0 && (
+                        <div style={{ fontSize: 11, color: '#1d4ed8', marginTop: 2 }}>Spaces: {ad.ad_spaces.join(', ')}</div>
+                      )}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11.5 }}>
+                        <span>Valid: {ad.total_valid_days}d · Done: <strong>{ad.completed_days}d</strong> · Left: {ad.remaining_days}d</span>
+                        <span>Earned: <strong style={{ color: '#15803d' }}>{formatCurrency(ad.earned_to_date)}</strong> · Future: {formatCurrency(ad.future_earning)}</span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Withdrawal History */}
+              <div className="card" style={{ padding: 12 }}>
+                <h4 className="card-title" style={{ marginBottom: 8 }}>Withdrawal History ({(earningsData.withdrawals || []).length})</h4>
+                {(earningsData.withdrawals || []).length === 0 ? (
+                  <div style={{ fontSize: 12, color: '#64748b' }}>No withdrawal requests submitted yet.</div>
+                ) : (
+                  (earningsData.withdrawals || []).map((w) => (
+                    <div key={w.id} style={{ padding: '8px 0', borderBottom: '1px solid #f1f5f9', fontSize: 12 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong>{formatCurrency(w.amount)} ({w.payment_method || w.payout_method})</strong>
+                        <ApprovalBadge status={w.status} />
+                      </div>
+                      <div style={{ color: '#64748b', fontSize: 11 }}>
+                        {w.withdrawal_code} · Requested: {formatDateTime(w.requested_at)}
+                        {w.paid_at ? ` · Paid: ${formatDateTime(w.paid_at)}` : ''}
+                      </div>
+                      {w.transaction_id && <div style={{ color: '#15803d', fontSize: 11 }}>Txn ID: {w.transaction_id}</div>}
+                      {w.status === 'REJECTED' && w.rejection_reason && (
+                        <div style={{ color: '#b91c1c', fontSize: 11 }}>Rejected: {w.rejection_reason} (Restored to Available Balance)</div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
 
               <div className="card" style={{ padding: 12 }}>
-                <h4 className="card-title" style={{ marginBottom: 8 }}>Payment History ({earningsData.payouts.length})</h4>
+                <h4 className="card-title" style={{ marginBottom: 8 }}>Direct Payout Batches ({earningsData.payouts.length})</h4>
                 {earningsData.payouts.length === 0 ? (
-                  <div style={{ fontSize: 12, color: '#64748b' }}>No payouts processed yet.</div>
+                  <div style={{ fontSize: 12, color: '#64748b' }}>No direct payouts processed yet.</div>
                 ) : (
                   earningsData.payouts.map((py) => (
                     <div key={py.id} style={{ padding: '8px 0', borderBottom: '1px solid #f1f5f9', fontSize: 12 }}>
@@ -544,30 +797,73 @@ export default function PartnerPortal({ onSwitchPortal }) {
                 </div>
               </div>
 
-              {/* GPS Consent & Background Tracking Simulator */}
+              {/* GPS Consent, 1s Real Mobile Tracking & Background Sync */}
               <div className="card" style={{ padding: 14 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <strong style={{ fontSize: 13 }}>GPS Background Tracking</strong>
+                  <strong style={{ fontSize: 13 }}>Real-Time Mobile GPS Tracking</strong>
                   <GpsFreshnessBadge freshness={profileData.vehicle?.gps_freshness} />
                 </div>
                 <div style={{ fontSize: 11, color: '#475569', background: '#f8fafc', padding: 8, borderRadius: 8, marginBottom: 8 }}>
                   {profileData.gps_config.battery_guidance}
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 12 }}>
                   <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                     <input type="checkbox" checked={Boolean(profileData.partner.gps_consent_given)} onChange={(e) => handleConsentToggle(e.target.checked)} />
                     Location Consent Active
                   </label>
                   <select className="select" style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }} value={profileData.gps_config.interval_seconds} onChange={(e) => handleIntervalChange(e.target.value)}>
+                    <option value="1">Every 1s (Live)</option>
+                    <option value="2">Every 2s</option>
+                    <option value="5">Every 5s</option>
+                    <option value="10">Every 10s</option>
                     <option value="15">Every 15s</option>
                     <option value="30">Every 30s</option>
                     <option value="60">Every 60s</option>
-                    <option value="120">Every 120s</option>
                   </select>
                 </div>
+
+                {liveMode !== 'off' && (
+                  <div className="alert-banner alert-success" style={{ fontSize: 11, marginBottom: 10 }}>
+                    <strong>{liveMode === 'real' ? 'LIVE MOBILE GPS ACTIVE' : 'LIVE ROUTE SIMULATION ACTIVE'}</strong> ({intervalSeconds}s interval)
+                    {liveTelemetry && (
+                      <div style={{ marginTop: 3 }}>
+                        Coords: {liveTelemetry.lat}, {liveTelemetry.lng} · Speed: {liveTelemetry.speed} km/h · Saved: {pointsSavedCount} pts
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${liveMode === 'real' ? 'btn-danger' : 'btn-success'}`}
+                    disabled={!profileData.partner.gps_consent_given}
+                    onClick={() => {
+                      if (liveMode === 'real') {
+                        setLiveMode('off');
+                      } else if (!navigator.geolocation) {
+                        setError('Geolocation is not supported on this device/browser.');
+                      } else {
+                        setError('');
+                        setLiveMode('real');
+                      }
+                    }}
+                  >
+                    {liveMode === 'real' ? 'Stop Real Mobile GPS' : 'Start Real Mobile GPS'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${liveMode === 'sim' ? 'btn-danger' : 'btn-primary'}`}
+                    disabled={!profileData.partner.gps_consent_given}
+                    onClick={() => setLiveMode((m) => (m === 'sim' ? 'off' : 'sim'))}
+                  >
+                    {liveMode === 'sim' ? 'Stop Auto-Move' : 'Auto-Move Route Test'}
+                  </button>
+                </div>
+
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <button type="button" className="btn btn-sm btn-primary" onClick={() => handleSendGpsPing(false)}>Send GPS Ping</button>
-                  <button type="button" className="btn btn-sm" onClick={() => handleSendGpsPing(true)}>Use Real GPS</button>
+                  <button type="button" className="btn btn-sm" onClick={() => handleSendGpsPing(false)}>Single Ping (Sim)</button>
+                  <button type="button" className="btn btn-sm" onClick={() => handleSendGpsPing(true)}>Single Ping (Device)</button>
                   <button type="button" className="btn btn-sm" onClick={() => setOfflineSim((o) => !o)}>
                     {offlineSim ? 'Offline: ON' : 'Simulate Offline'}
                   </button>

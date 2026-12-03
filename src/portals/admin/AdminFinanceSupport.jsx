@@ -47,7 +47,7 @@ export function AdminSupport() {
         body: {
           status: editing.status,
           priority: editing.priority,
-          assigned_to: editing.assigned_to ? Number(editing.assigned_to) : null,
+          assigned_to: editing.assigned_to || null,
           call_notes: editing.call_notes,
           visit_scheduled_at: editing.visit_scheduled_at,
           resolution_notes: editing.resolution_notes
@@ -163,33 +163,38 @@ export function AdminSupport() {
 }
 
 export function AdminFinance() {
-  const [tab, setTab] = useState('partner');
+  const [tab, setTab] = useState('withdrawals');
   const [earningsData, setEarningsData] = useState({ earnings: [], partner_summaries: [] });
   const [payouts, setPayouts] = useState([]);
+  const [withdrawals, setWithdrawals] = useState([]);
   const [invoicesData, setInvoicesData] = useState({ invoices: [], receipts: [] });
   const [clients, setClients] = useState([]);
   const [campaigns, setCampaigns] = useState([]);
   const [payoutModal, setPayoutModal] = useState(null);
+  const [withdrawPayModal, setWithdrawPayModal] = useState(null);
   const [paymentModal, setPaymentModal] = useState(null);
   const [showInvoiceModal, setShowInvoiceModal] = useState(false);
   const [msg, setMsg] = useState('');
   const [error, setError] = useState('');
 
   const [payoutForm, setPayoutForm] = useState({ payment_method: 'UPI', transaction_reference: '', batch_label: 'Weekly Cycle', notes: '' });
+  const [withdrawPayForm, setWithdrawPayForm] = useState({ payment_method: 'UPI', transaction_id: '', notes: '' });
   const [payForm, setPayForm] = useState({ amount: '', payment_method: 'NEFT', transaction_reference: '', notes: '' });
   const [invForm, setInvForm] = useState({ client_id: '', campaign_id: '', subtotal_amount: '', tax_percent: '18', notes: '' });
 
   const loadAll = useCallback(async () => {
     try {
-      const [eRes, pRes, iRes, cRes, cmRes] = await Promise.all([
+      const [eRes, pRes, wRes, iRes, cRes, cmRes] = await Promise.all([
         apiRequest('ADMIN', '/api/admin/finance/partner-earnings'),
         apiRequest('ADMIN', '/api/admin/finance/payouts'),
+        apiRequest('ADMIN', '/api/admin/finance/withdrawals'),
         apiRequest('ADMIN', '/api/admin/finance/invoices'),
         apiRequest('ADMIN', '/api/admin/clients'),
         apiRequest('ADMIN', '/api/admin/campaigns')
       ]);
       setEarningsData(eRes);
       setPayouts(pRes.payouts || []);
+      setWithdrawals(wRes.withdrawals || []);
       setInvoicesData(iRes);
       setClients(cRes.clients || []);
       setCampaigns(cmRes.campaigns || []);
@@ -203,13 +208,15 @@ export function AdminFinance() {
     Promise.all([
       apiRequest('ADMIN', '/api/admin/finance/partner-earnings'),
       apiRequest('ADMIN', '/api/admin/finance/payouts'),
+      apiRequest('ADMIN', '/api/admin/finance/withdrawals'),
       apiRequest('ADMIN', '/api/admin/finance/invoices'),
       apiRequest('ADMIN', '/api/admin/clients'),
       apiRequest('ADMIN', '/api/admin/campaigns')
-    ]).then(([eRes, pRes, iRes, cRes, cmRes]) => {
+    ]).then(([eRes, pRes, wRes, iRes, cRes, cmRes]) => {
       if (!active) return;
       setEarningsData(eRes);
       setPayouts(pRes.payouts || []);
+      setWithdrawals(wRes.withdrawals || []);
       setInvoicesData(iRes);
       setClients(cRes.clients || []);
       setCampaigns(cmRes.campaigns || []);
@@ -254,8 +261,8 @@ export function AdminFinance() {
       const res = await apiRequest('ADMIN', '/api/admin/finance/invoices', {
         method: 'POST',
         body: {
-          client_id: Number(invForm.client_id),
-          campaign_id: Number(invForm.campaign_id),
+          client_id: invForm.client_id,
+          campaign_id: invForm.campaign_id,
           subtotal_amount: Number(invForm.subtotal_amount),
           tax_percent: Number(invForm.tax_percent),
           notes: invForm.notes
@@ -289,24 +296,139 @@ export function AdminFinance() {
     }
   }
 
+  async function handleWithdrawalAction(w, action) {
+    let rejection_reason = '';
+    if (action === 'REJECT') {
+      rejection_reason = window.prompt(`Enter rejection reason for ${w.withdrawal_code} (amount ₹${w.amount} will be restored to driver wallet):`);
+      if (!rejection_reason) return;
+    }
+    try {
+      setError('');
+      await apiRequest('ADMIN', `/api/admin/finance/withdrawals/${w.id}`, {
+        method: 'PATCH',
+        body: { action, rejection_reason }
+      });
+      setMsg(`Withdrawal ${w.withdrawal_code} marked ${action === 'APPROVE' ? 'APPROVED' : 'REJECTED'}`);
+      loadAll();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleConfirmWithdrawalPay(e) {
+    e.preventDefault();
+    if (!withdrawPayModal) return;
+    try {
+      setError('');
+      await apiRequest('ADMIN', `/api/admin/finance/withdrawals/${withdrawPayModal.id}`, {
+        method: 'PATCH',
+        body: {
+          action: 'MARK_PAID',
+          payment_method: withdrawPayForm.payment_method,
+          transaction_id: withdrawPayForm.transaction_id,
+          notes: withdrawPayForm.notes
+        }
+      });
+      setMsg(`Withdrawal ${withdrawPayModal.withdrawal_code} marked PAID (${withdrawPayForm.transaction_id})`);
+      setWithdrawPayModal(null);
+      setWithdrawPayForm({ payment_method: 'UPI', transaction_id: '', notes: '' });
+      loadAll();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  const pendingWithdrawalCount = withdrawals.filter((w) => w.status === 'PENDING' || w.status === 'APPROVED').length;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {error && <div className="alert-banner alert-error">{error}</div>}
       {msg && <div className="alert-banner alert-success">{msg}</div>}
 
       <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" className={`btn ${tab === 'withdrawals' ? 'btn-primary' : ''}`} onClick={() => setTab('withdrawals')}>
+            Driver Withdrawals {pendingWithdrawalCount > 0 ? `(${pendingWithdrawalCount})` : ''}
+          </button>
           <button type="button" className={`btn ${tab === 'partner' ? 'btn-primary' : ''}`} onClick={() => setTab('partner')}>Partner Earnings & Payouts</button>
           <button type="button" className={`btn ${tab === 'client' ? 'btn-primary' : ''}`} onClick={() => setTab('client')}>Client Invoices & Receipts</button>
         </div>
-        {tab === 'partner' ? (
+        {tab !== 'client' ? (
           <button type="button" className="btn btn-success" onClick={handleSyncAccruals}>Run Daily Earnings Accrual</button>
         ) : (
           <button type="button" className="btn btn-primary" onClick={() => setShowInvoiceModal(true)}>+ Create Client Invoice</button>
         )}
       </div>
 
-      {tab === 'partner' ? (
+      {tab === 'withdrawals' ? (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Code</th>
+                <th>Driver & Account</th>
+                <th>Amount</th>
+                <th>Request Date</th>
+                <th>Payment / Txn ID</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {withdrawals.length === 0 ? (
+                <tr><td colSpan={7} className="empty-state">No driver withdrawal requests yet.</td></tr>
+              ) : (
+                withdrawals.map((w) => (
+                  <tr key={w.id}>
+                    <td><strong>{w.withdrawal_code}</strong></td>
+                    <td>
+                      <strong>{w.partner_name}</strong> ({w.partner_code})
+                      <div style={{ fontSize: 11, color: '#64748b' }}>{w.partner_mobile} · {w.payout_masked}</div>
+                    </td>
+                    <td style={{ fontWeight: 800 }}>{formatCurrency(w.amount)}</td>
+                    <td style={{ fontSize: 12 }}>{formatDateTime(w.requested_at)}</td>
+                    <td style={{ fontSize: 12 }}>
+                      {w.status === 'PAID' ? (
+                        <>
+                          <strong>{w.payment_method}</strong> · {w.transaction_id}
+                          <div style={{ color: '#15803d', fontSize: 11 }}>Paid: {formatDateTime(w.paid_at)}</div>
+                        </>
+                      ) : w.status === 'REJECTED' ? (
+                        <span style={{ color: '#b91c1c' }}>{w.rejection_reason || 'Rejected'}</span>
+                      ) : (
+                        <span style={{ color: '#64748b' }}>{w.payout_method} requested</span>
+                      )}
+                    </td>
+                    <td><ApprovalBadge status={w.status} /></td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                        {w.status === 'PENDING' && (
+                          <button type="button" className="btn btn-sm" onClick={() => handleWithdrawalAction(w, 'APPROVE')}>Approve</button>
+                        )}
+                        {['PENDING', 'APPROVED'].includes(w.status) && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-success"
+                              onClick={() => {
+                                setWithdrawPayModal(w);
+                                setWithdrawPayForm({ payment_method: w.payout_method || 'UPI', transaction_id: '', notes: '' });
+                              }}
+                            >
+                              Mark Paid
+                            </button>
+                            <button type="button" className="btn btn-sm btn-danger" onClick={() => handleWithdrawalAction(w, 'REJECT')}>Reject</button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      ) : tab === 'partner' ? (
         <>
           <div className="table-wrap">
             <table className="data-table">
@@ -402,6 +524,36 @@ export function AdminFinance() {
             </div>
           </div>
         </>
+      )}
+
+      {withdrawPayModal && (
+        <div className="modal-backdrop">
+          <div className="modal-box">
+            <h3 style={{ marginTop: 0 }}>Mark Withdrawal Paid — {withdrawPayModal.withdrawal_code}</h3>
+            <p style={{ fontSize: 13 }}>
+              Driver: <strong>{withdrawPayModal.partner_name}</strong> · Amount: <strong>{formatCurrency(withdrawPayModal.amount)}</strong> ({withdrawPayModal.payout_masked})
+            </p>
+            <form onSubmit={handleConfirmWithdrawalPay}>
+              <div className="grid-2">
+                <div className="field">
+                  <label>Payment Method *</label>
+                  <select className="select" value={withdrawPayForm.payment_method} onChange={(e) => setWithdrawPayForm({ ...withdrawPayForm, payment_method: e.target.value })}>
+                    <option value="UPI">UPI</option><option value="IMPS">IMPS</option><option value="NEFT">NEFT</option><option value="BANK">BANK</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Transaction ID / UTR *</label>
+                  <input className="input" required value={withdrawPayForm.transaction_id} onChange={(e) => setWithdrawPayForm({ ...withdrawPayForm, transaction_id: e.target.value })} placeholder="UTR / UPI Ref No." />
+                </div>
+              </div>
+              <div className="field"><label>Notes</label><input className="input" value={withdrawPayForm.notes} onChange={(e) => setWithdrawPayForm({ ...withdrawPayForm, notes: e.target.value })} /></div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn" onClick={() => setWithdrawPayModal(null)}>Cancel</button>
+                <button type="submit" className="btn btn-success">Confirm Payment & Record Txn</button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {payoutModal && (

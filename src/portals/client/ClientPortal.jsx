@@ -6,9 +6,11 @@ import {
   formatCurrency,
   formatDate,
   formatDateTime,
+  formatRelativeTime,
   getStoredSession,
   saveStoredSession
 } from '../../lib/api';
+import { createPortalSocket } from '../../lib/socket';
 import { ApprovalBadge, AssignmentStatusBadge, GpsFreshnessBadge } from '../../components/Badges';
 import RouteMap from '../../components/RouteMap';
 
@@ -18,12 +20,19 @@ export default function ClientPortal({ onSwitchPortal }) {
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
 
-  const [tab, setTab] = useState('home'); // home | campaigns | billing | requests
+  const [tab, setTab] = useState('home'); // home | map | campaigns | billing | requests
   const [homeData, setHomeData] = useState(null);
   const [campaignsData, setCampaignsData] = useState([]);
   const [billingData, setBillingData] = useState(null);
   const [tickets, setTickets] = useState([]);
   const [selectedVehicle, setSelectedVehicle] = useState(null);
+  const [mapCampaignFilter, setMapCampaignFilter] = useState('');
+  const [mapCityFilter, setMapCityFilter] = useState('');
+  const [mapStatusFilter, setMapStatusFilter] = useState('ALL');
+  const [selectedMapVehicle, setSelectedMapVehicle] = useState(null);
+  const [selectedMapRoute, setSelectedMapRoute] = useState(null);
+  const [showMapRoute, setShowMapRoute] = useState(true);
+  const [autoRefreshSeconds, setAutoRefreshSeconds] = useState(0);
   const [dateFilter, setDateFilter] = useState({ start_date: '', end_date: '' });
   const [searchFilter, setSearchFilter] = useState({ campaign_id: '', city: '', area: '', status: '', search: '' });
   const [reqForm, setReqForm] = useState({ category: 'ASSIGNMENT_REQUEST', subject: '', description: '' });
@@ -69,6 +78,67 @@ export default function ClientPortal({ onSwitchPortal }) {
     });
     return () => { active = false; };
   }, [session, searchFilter]);
+
+  useEffect(() => {
+    if (!session || tab !== 'map' || !selectedMapVehicle || !showMapRoute) {
+      return;
+    }
+    let active = true;
+    apiRequest('CLIENT', `/api/client/vehicles/${selectedMapVehicle.assignment_id}`)
+      .then((res) => { if (active) setSelectedMapRoute(res); })
+      .catch(() => { /* ignore */ });
+    return () => { active = false; };
+  }, [session, tab, selectedMapVehicle, showMapRoute]);
+
+  useEffect(() => {
+    if (!session || tab !== 'map' || !autoRefreshSeconds) return;
+    const timer = setInterval(() => {
+      loadClientWorkspace();
+      if (selectedMapVehicle && showMapRoute) {
+        apiRequest('CLIENT', `/api/client/vehicles/${selectedMapVehicle.assignment_id}`)
+          .then((res) => setSelectedMapRoute(res))
+          .catch(() => { /* ignore */ });
+      }
+    }, autoRefreshSeconds * 1000);
+    return () => clearInterval(timer);
+  }, [session, tab, autoRefreshSeconds, loadClientWorkspace, selectedMapVehicle, showMapRoute]);
+
+  useEffect(() => {
+    if (!session) return undefined;
+    const socket = createPortalSocket('CLIENT');
+    if (!socket) return undefined;
+
+    const onLoc = (payload) => {
+      if (!payload?.vehicle_id) return;
+      setCampaignsData((prev) =>
+        prev.map((c) => ({
+          ...c,
+          vehicles: (c.vehicles || []).map((v) =>
+            String(v.vehicle_id) === String(payload.vehicle_id)
+              ? {
+                  ...v,
+                  last_gps_at: payload.last_gps_at,
+                  gps_freshness: payload.gps_freshness,
+                  latest_location:
+                    payload.last_gps_lat !== null && payload.last_gps_lng !== null
+                      ? {
+                          ...(v.latest_location || {}),
+                          latitude: payload.last_gps_lat,
+                          longitude: payload.last_gps_lng
+                        }
+                      : v.latest_location
+                }
+              : v
+          )
+        }))
+      );
+    };
+    socket.on('vehicle:location', onLoc);
+    return () => {
+      socket.off('vehicle:location', onLoc);
+      socket.disconnect();
+    };
+  }, [session]);
 
   async function openVehicleDetail(assignmentId, customDates = dateFilter) {
     try {
@@ -151,6 +221,58 @@ export default function ClientPortal({ onSwitchPortal }) {
   const client = homeData?.client;
   const summary = homeData?.summary;
 
+  const cityPreset = ['Lucknow', 'Gurugram', 'Delhi', 'Noida', 'Kanpur', 'Jaipur', 'Varanasi', 'Agra', 'Ghaziabad', 'Prayagraj'];
+
+  const campaignScopedVehicles = campaignsData
+    .filter((c) => !mapCampaignFilter || String(c.id) === String(mapCampaignFilter))
+    .flatMap((c) => (c.vehicles || []).map((v) => ({
+      id: v.assignment_id,
+      assignment_id: v.assignment_id,
+      vehicle_id: v.vehicle_id,
+      vehicle_code: v.vehicle_code,
+      vehicle_category: v.vehicle_category || 'E_RICKSHAW',
+      ad_spaces: v.ad_spaces || [],
+      masked_identifier: v.masked_identifier,
+      city: v.city || c.city,
+      operating_zone: v.operating_zone,
+      active_campaign_name: c.name,
+      campaign_code: c.campaign_code,
+      ad_status: v.status,
+      active_days: v.active_days,
+      physical_verified: v.physical_verified,
+      last_gps_lat: v.latest_location?.latitude ?? null,
+      last_gps_lng: v.latest_location?.longitude ?? null,
+      last_gps_at: v.last_gps_at,
+      gps_freshness: v.gps_freshness
+    })));
+
+  const mapCityMap = new Map();
+  for (const name of cityPreset) {
+    mapCityMap.set(name.toLowerCase(), { label: name, count: 0 });
+  }
+  for (const v of campaignScopedVehicles) {
+    const rawCity = String(v.city || '').trim();
+    if (!rawCity) continue;
+    const key = rawCity.toLowerCase();
+    const existing = mapCityMap.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      mapCityMap.set(key, { label: rawCity, count: 1 });
+    }
+  }
+  const mapCityOptions = Array.from(mapCityMap.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+
+  const allAssignedMapVehicles = campaignScopedVehicles.filter((v) =>
+    !mapCityFilter || String(v.city || '').trim().toLowerCase() === mapCityFilter.toLowerCase()
+  );
+
+  const filteredMapVehicles = allAssignedMapVehicles.filter((v) => {
+    if (mapStatusFilter === 'ACTIVE') return v.ad_status === 'ACTIVE';
+    if (mapStatusFilter === 'LIVE_GPS') return v.gps_freshness?.status === 'ONLINE';
+    return true;
+  });
+
   return (
     <div className="portal-shell">
       <aside className="sidebar" style={{ background: '#0c2340' }}>
@@ -165,6 +287,7 @@ export default function ClientPortal({ onSwitchPortal }) {
         </div>
         <div className="sidebar-nav">
           <button type="button" className={`nav-item ${tab === 'home' ? 'active' : ''}`} onClick={() => { setTab('home'); setSelectedVehicle(null); }}>Home Overview</button>
+          <button type="button" className={`nav-item ${tab === 'map' ? 'active' : ''}`} onClick={() => { setTab('map'); setSelectedVehicle(null); }}>Live Map</button>
           <button type="button" className={`nav-item ${tab === 'campaigns' ? 'active' : ''}`} onClick={() => setTab('campaigns')}>Campaigns & Vehicles</button>
           <button type="button" className={`nav-item ${tab === 'billing' ? 'active' : ''}`} onClick={() => { setTab('billing'); setSelectedVehicle(null); }}>Billing & Invoices</button>
           {user?.client_settings?.allow_support_requests && (
@@ -239,6 +362,179 @@ export default function ClientPortal({ onSwitchPortal }) {
                       <span style={{ color: '#64748b', whiteSpace: 'nowrap' }}>{formatDateTime(act.changed_at)}</span>
                     </div>
                   ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'map' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div className="grid-4">
+                <div className="stat-card">
+                  <div className="stat-label">Vehicles on Ads</div>
+                  <div className="stat-value">{allAssignedMapVehicles.length}</div>
+                  <div className="stat-sub">{allAssignedMapVehicles.filter((v) => v.ad_status === 'ACTIVE').length} running ads</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Live GPS in City</div>
+                  <div className="stat-value" style={{ color: '#15803d' }}>
+                    {allAssignedMapVehicles.filter((v) => v.gps_freshness?.status === 'ONLINE').length} Live
+                  </div>
+                  <div className="stat-sub">Recently updated coordinates</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">Stale GPS</div>
+                  <div className="stat-value" style={{ color: '#b45309' }}>
+                    {allAssignedMapVehicles.filter((v) => v.gps_freshness?.status === 'STALE').length} Stale
+                  </div>
+                  <div className="stat-sub">Not updated in last few mins</div>
+                </div>
+                <div className="stat-card">
+                  <div className="stat-label">GPS Unavailable</div>
+                  <div className="stat-value" style={{ color: '#64748b' }}>
+                    {allAssignedMapVehicles.filter((v) => !v.gps_freshness || v.gps_freshness.status === 'UNAVAILABLE').length} Off
+                  </div>
+                  <div className="stat-sub">Policy: {client?.gps_detail_level || 'PRECISE'}</div>
+                </div>
+              </div>
+
+              <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <select className="select" style={{ width: 'auto' }} value={mapCityFilter} onChange={(e) => { setMapCityFilter(e.target.value); setSelectedMapVehicle(null); }}>
+                    <option value="">All Cities ({campaignScopedVehicles.length})</option>
+                    {mapCityOptions.map((ct) => (
+                      <option key={ct.label} value={ct.label}>{ct.label} ({ct.count})</option>
+                    ))}
+                  </select>
+                  <select className="select" style={{ width: 'auto' }} value={mapCampaignFilter} onChange={(e) => { setMapCampaignFilter(e.target.value); setSelectedMapVehicle(null); }}>
+                    <option value="">All Campaigns ({campaignsData.length})</option>
+                    {campaignsData.map((c) => (
+                      <option key={c.id} value={c.id}>{c.name} ({c.vehicles?.length || 0} vehicles)</option>
+                    ))}
+                  </select>
+                  <select className="select" style={{ width: 'auto' }} value={mapStatusFilter} onChange={(e) => setMapStatusFilter(e.target.value)}>
+                    <option value="ALL">All Vehicles ({allAssignedMapVehicles.length})</option>
+                    <option value="ACTIVE">Running Ads Only</option>
+                    <option value="LIVE_GPS">Live GPS Only</option>
+                  </select>
+                </div>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={showMapRoute} onChange={(e) => { setShowMapRoute(e.target.checked); if (!e.target.checked) setSelectedMapRoute(null); }} />
+                    Show Saved Path
+                  </label>
+                  <select className="select" style={{ width: 'auto' }} value={autoRefreshSeconds} onChange={(e) => setAutoRefreshSeconds(Number(e.target.value))}>
+                    <option value="0">Auto-refresh: Off</option>
+                    <option value="2">Live: Every 2s</option>
+                    <option value="5">Live: Every 5s</option>
+                    <option value="15">Every 15s</option>
+                  </select>
+                  <button type="button" className="btn btn-sm btn-primary" onClick={() => {
+                    loadClientWorkspace();
+                    if (selectedMapVehicle && showMapRoute) {
+                      apiRequest('CLIENT', `/api/client/vehicles/${selectedMapVehicle.assignment_id}`)
+                        .then((res) => setSelectedMapRoute(res))
+                        .catch(() => { /* ignore */ });
+                    }
+                  }}>Refresh Map</button>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.8fr) minmax(280px, 1fr)', gap: 16 }}>
+                <div className="card" style={{ padding: 14 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                    <h3 className="card-title" style={{ margin: 0 }}>City Live Fleet Map ({filteredMapVehicles.length} Vehicles)</h3>
+                    <span style={{ fontSize: 12, color: '#64748b' }}>Click any vehicle pin to see saved path</span>
+                  </div>
+                  <RouteMap
+                    vehicles={filteredMapVehicles}
+                    routePoints={showMapRoute && selectedMapRoute ? selectedMapRoute.route_points : []}
+                    gaps={showMapRoute && selectedMapRoute ? selectedMapRoute.tracking_gaps : []}
+                    gpsDetailLevel={client?.gps_detail_level || 'PRECISE'}
+                    cityHint={mapCityFilter}
+                    height={430}
+                    selectedVehicleId={selectedMapVehicle?.id}
+                    onSelectVehicle={(v) => { setSelectedMapRoute(null); setSelectedMapVehicle(v); }}
+                  />
+                  {selectedMapVehicle && (
+                    <div style={{
+                      marginTop: 12,
+                      padding: 12,
+                      borderRadius: 10,
+                      background: '#f8fafc',
+                      border: '1px solid #cbd5e1',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 10
+                    }}>
+                      <div style={{ fontSize: 12 }}>
+                        <div style={{ fontWeight: 700, fontSize: 14 }}>{selectedMapVehicle.masked_identifier}</div>
+                        <div style={{ color: '#475569' }}>
+                          Campaign: <strong>{selectedMapVehicle.active_campaign_name}</strong> · Zone: {selectedMapVehicle.operating_zone || selectedMapVehicle.city}
+                          {' · '}{selectedMapVehicle.vehicle_category === 'TAXI_CAB' ? 'Taxi / Cab' : 'E-Rickshaw'}
+                          {selectedMapVehicle.ad_spaces?.length > 0 ? ` (${selectedMapVehicle.ad_spaces.join(', ')})` : ''}
+                        </div>
+                        <div style={{ color: '#64748b', marginTop: 2 }}>
+                          Last Update: {formatDateTime(selectedMapVehicle.last_gps_at)} ({formatRelativeTime(selectedMapVehicle.last_gps_at)}) · Active Days: {selectedMapVehicle.active_days}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <AssignmentStatusBadge status={selectedMapVehicle.ad_status} />
+                        <GpsFreshnessBadge freshness={selectedMapVehicle.gps_freshness} />
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => {
+                            setTab('campaigns');
+                            openVehicleDetail(selectedMapVehicle.assignment_id);
+                          }}
+                        >
+                          Route & Timeline →
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', maxHeight: 560 }}>
+                  <h4 className="card-title" style={{ marginBottom: 10 }}>Assigned Vehicles ({filteredMapVehicles.length})</h4>
+                  <div style={{ overflowY: 'auto', flex: 1, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {filteredMapVehicles.length === 0 ? (
+                      <div style={{ fontSize: 13, color: '#64748b' }}>No vehicles match the selected filter.</div>
+                    ) : (
+                      filteredMapVehicles.map((v) => {
+                        const isSel = selectedMapVehicle?.id === v.id;
+                        return (
+                          <div
+                            key={v.id}
+                            onClick={() => { setSelectedMapRoute(null); setSelectedMapVehicle(v); }}
+                            style={{
+                              padding: 10,
+                              borderRadius: 9,
+                              border: isSel ? '2px solid #2563eb' : '1px solid #e2e8f0',
+                              background: isSel ? '#eff6ff' : '#ffffff',
+                              cursor: 'pointer',
+                              fontSize: 12
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                              <strong>{v.masked_identifier}</strong>
+                              <AssignmentStatusBadge status={v.ad_status} />
+                            </div>
+                            <div style={{ color: '#475569', marginBottom: 4 }}>
+                              {v.operating_zone || 'City'} ({v.city}) · {v.active_campaign_name}
+                            </div>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                              <GpsFreshnessBadge freshness={v.gps_freshness} />
+                              <span style={{ fontSize: 11, color: '#64748b' }}>{formatDateTime(v.last_gps_at)}</span>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
               </div>
             </div>

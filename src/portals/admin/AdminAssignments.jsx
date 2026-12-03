@@ -2,14 +2,29 @@ import { useCallback, useEffect, useState } from 'react';
 import { apiRequest, fileToDataUrl, formatCurrency, formatDateTime } from '../../lib/api';
 import { AssignmentStatusBadge, GpsFreshnessBadge } from '../../components/Badges';
 
+const DEFAULT_SPACES = {
+  E_RICKSHAW: ['Back Side'],
+  TAXI_CAB: ['Roof / Luggage Carrier']
+};
+
 export default function AdminAssignments() {
   const [assignments, setAssignments] = useState([]);
   const [clients, setClients] = useState([]);
   const [campaigns, setCampaigns] = useState([]);
   const [campaignDetail, setCampaignDetail] = useState(null);
-  const [eligibleVehicles, setEligibleVehicles] = useState([]);
+  const [allVehicles, setAllVehicles] = useState([]);
+  const [spaces, setSpaces] = useState([]);
+  const [cityPricing, setCityPricing] = useState([]);
+  const [pricingPreview, setPricingPreview] = useState(null);
+
+  const [filterCity, setFilterCity] = useState('');
+  const [filterCategory, setFilterCategory] = useState('');
+  const [filterStatus, setFilterStatus] = useState('');
+
   const [selectedHistory, setSelectedHistory] = useState(null);
   const [verifyModal, setVerifyModal] = useState(null);
+  const [editSpacesModal, setEditSpacesModal] = useState(null);
+  const [editSpacesSelection, setEditSpacesSelection] = useState([]);
   const [showAssign, setShowAssign] = useState(false);
   const [msg, setMsg] = useState('');
   const [error, setError] = useState('');
@@ -18,10 +33,15 @@ export default function AdminAssignments() {
     client_id: '',
     campaign_id: '',
     creative_id: '',
+    city: 'Lucknow',
+    vehicle_category: 'E_RICKSHAW',
+    ad_spaces: ['Back Side'],
     vehicle_ids: [],
-    start_at: new Date().toISOString().slice(0, 16),
-    planned_end_at: new Date(Date.now() + 25 * 86400000).toISOString().slice(0, 16),
+    start_at: new Date().toISOString().slice(0, 10),
+    planned_end_at: new Date(Date.now() + 29 * 86400000).toISOString().slice(0, 10),
+    package_type: 'DAILY',
     partner_daily_rate: '',
+    advertiser_price_per_day: '',
     earning_policy: 'ACTIVE_DAYS_ONLY',
     special_terms: ''
   }));
@@ -37,39 +57,84 @@ export default function AdminAssignments() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [asRes, clRes, cmRes, vhRes] = await Promise.all([
-        apiRequest('ADMIN', '/api/admin/assignments'),
+      const qs = new URLSearchParams();
+      if (filterCity) qs.set('city', filterCity);
+      if (filterCategory) qs.set('vehicle_category', filterCategory);
+      if (filterStatus) qs.set('status', filterStatus);
+
+      const [asRes, clRes, cmRes, vhRes, spRes, prRes] = await Promise.all([
+        apiRequest('ADMIN', `/api/admin/assignments?${qs.toString()}`),
         apiRequest('ADMIN', '/api/admin/clients'),
         apiRequest('ADMIN', '/api/admin/campaigns'),
-        apiRequest('ADMIN', '/api/admin/vehicles?eligible_only=true')
+        apiRequest('ADMIN', '/api/admin/vehicles'),
+        apiRequest('ADMIN', '/api/admin/spaces?active_only=true'),
+        apiRequest('ADMIN', '/api/admin/pricing?status=ACTIVE')
       ]);
       setAssignments(asRes.assignments || []);
       setClients(clRes.clients || []);
       setCampaigns(cmRes.campaigns || []);
-      setEligibleVehicles(vhRes.vehicles || []);
+      setAllVehicles(vhRes.vehicles || []);
+      setSpaces(spRes.spaces || []);
+      setCityPricing(prRes.pricing || []);
     } catch (err) {
       setError(err.message);
     }
-  }, []);
+  }, [filterCity, filterCategory, filterStatus]);
 
   useEffect(() => {
     let active = true;
+    const qs = new URLSearchParams();
+    if (filterCity) qs.set('city', filterCity);
+    if (filterCategory) qs.set('vehicle_category', filterCategory);
+    if (filterStatus) qs.set('status', filterStatus);
+
     Promise.all([
-      apiRequest('ADMIN', '/api/admin/assignments'),
+      apiRequest('ADMIN', `/api/admin/assignments?${qs.toString()}`),
       apiRequest('ADMIN', '/api/admin/clients'),
       apiRequest('ADMIN', '/api/admin/campaigns'),
-      apiRequest('ADMIN', '/api/admin/vehicles?eligible_only=true')
-    ]).then(([asRes, clRes, cmRes, vhRes]) => {
-      if (!active) return;
-      setAssignments(asRes.assignments || []);
-      setClients(clRes.clients || []);
-      setCampaigns(cmRes.campaigns || []);
-      setEligibleVehicles(vhRes.vehicles || []);
-    }).catch((err) => {
-      if (active) setError(err.message);
-    });
+      apiRequest('ADMIN', '/api/admin/vehicles'),
+      apiRequest('ADMIN', '/api/admin/spaces?active_only=true'),
+      apiRequest('ADMIN', '/api/admin/pricing?status=ACTIVE')
+    ])
+      .then(([asRes, clRes, cmRes, vhRes, spRes, prRes]) => {
+        if (!active) return;
+        setAssignments(asRes.assignments || []);
+        setClients(clRes.clients || []);
+        setCampaigns(cmRes.campaigns || []);
+        setAllVehicles(vhRes.vehicles || []);
+        setSpaces(spRes.spaces || []);
+        setCityPricing(prRes.pricing || []);
+      })
+      .catch((err) => {
+        if (active) setError(err.message);
+      });
     return () => { active = false; };
-  }, []);
+  }, [filterCity, filterCategory, filterStatus]);
+
+  // Recalculate city-wise pricing preview whenever city, category, spaces, dates, or package changes
+  useEffect(() => {
+    if (!showAssign || !form.city || !form.vehicle_category || form.ad_spaces.length === 0) {
+      return;
+    }
+    let active = true;
+    const qs = new URLSearchParams({
+      city: form.city,
+      vehicle_category: form.vehicle_category,
+      spaces: form.ad_spaces.join(','),
+      package_type: form.package_type,
+      start_date: form.start_at,
+      end_date: form.planned_end_at
+    });
+    apiRequest('ADMIN', `/api/admin/pricing/calculate?${qs.toString()}`)
+      .then((res) => {
+        if (!active) return;
+        setPricingPreview(res);
+      })
+      .catch(() => {
+        if (active) setPricingPreview(null);
+      });
+    return () => { active = false; };
+  }, [showAssign, form.city, form.vehicle_category, form.ad_spaces, form.package_type, form.start_at, form.planned_end_at]);
 
   async function handleSelectCampaign(campaignId) {
     setForm((f) => ({ ...f, campaign_id: campaignId, creative_id: '' }));
@@ -80,17 +145,23 @@ export default function AdminAssignments() {
     try {
       const det = await apiRequest('ADMIN', `/api/admin/campaigns/${campaignId}`);
       setCampaignDetail(det);
-      if (det.creatives?.length > 0) {
-        setForm((f) => ({
-          ...f,
-          campaign_id: campaignId,
-          creative_id: String(det.creatives[0].id),
-          partner_daily_rate: String(det.campaign.default_partner_daily_rate)
-        }));
-      }
+      setForm((f) => ({
+        ...f,
+        campaign_id: campaignId,
+        city: det.campaign.city || f.city,
+        creative_id: det.creatives?.length > 0 ? String(det.creatives[0].id) : ''
+      }));
     } catch (err) {
       setError(err.message);
     }
+  }
+
+  function toggleFormSpace(spaceName) {
+    setForm((f) => {
+      const exists = f.ad_spaces.includes(spaceName);
+      const next = exists ? f.ad_spaces.filter((s) => s !== spaceName) : [...f.ad_spaces, spaceName];
+      return { ...f, ad_spaces: next };
+    });
   }
 
   function toggleVehicleSelection(id) {
@@ -107,17 +178,26 @@ export default function AdminAssignments() {
     e.preventDefault();
     setError('');
     setMsg('');
+    if (form.ad_spaces.length === 0) {
+      setError('Select at least one advertisement space.');
+      return;
+    }
     try {
       const res = await apiRequest('ADMIN', '/api/admin/assignments', {
         method: 'POST',
         body: {
-          client_id: Number(form.client_id),
-          campaign_id: Number(form.campaign_id),
-          creative_id: Number(form.creative_id),
+          client_id: form.client_id,
+          campaign_id: form.campaign_id,
+          creative_id: form.creative_id,
+          city: form.city,
+          vehicle_category: form.vehicle_category,
+          ad_spaces: form.ad_spaces,
           vehicle_ids: form.vehicle_ids,
-          start_at: new Date(form.start_at).toISOString(),
-          planned_end_at: new Date(form.planned_end_at).toISOString(),
-          partner_daily_rate: form.partner_daily_rate ? Number(form.partner_daily_rate) : undefined,
+          start_at: new Date(`${form.start_at}T00:00:00Z`).toISOString(),
+          planned_end_at: new Date(`${form.planned_end_at}T23:59:59Z`).toISOString(),
+          package_type: form.package_type,
+          partner_daily_rate: form.partner_daily_rate !== '' ? Number(form.partner_daily_rate) : undefined,
+          advertiser_price_per_day: form.advertiser_price_per_day !== '' ? Number(form.advertiser_price_per_day) : undefined,
           earning_policy: form.earning_policy,
           special_terms: form.special_terms
         }
@@ -125,6 +205,34 @@ export default function AdminAssignments() {
       setMsg(res.message);
       setShowAssign(false);
       setForm((f) => ({ ...f, vehicle_ids: [] }));
+      loadAll();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleUpdateSpacesSubmit(e) {
+    e.preventDefault();
+    if (!editSpacesModal || editSpacesSelection.length === 0) return;
+    try {
+      setError('');
+      await apiRequest('ADMIN', `/api/admin/assignments/${editSpacesModal.id}/spaces`, {
+        method: 'PATCH',
+        body: { ad_spaces: editSpacesSelection }
+      });
+      setMsg(`Updated advertisement spaces for ${editSpacesModal.assignment_code} (${editSpacesModal.client_name})`);
+      setEditSpacesModal(null);
+      loadAll();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleExpireOverdue() {
+    try {
+      setError('');
+      const res = await apiRequest('ADMIN', '/api/admin/assignments/expire-overdue', { method: 'POST', body: {} });
+      setMsg(res.message);
       loadAll();
     } catch (err) {
       setError(err.message);
@@ -184,6 +292,25 @@ export default function AdminAssignments() {
   }
 
   const clientCampaigns = campaigns.filter((c) => !form.client_id || String(c.client_id) === String(form.client_id));
+  const categoryVehicles = allVehicles.filter(
+    (v) => v.approval_status === 'APPROVED' && (v.vehicle_category || 'E_RICKSHAW') === form.vehicle_category
+  );
+  const eligibleFreeVehicles = categoryVehicles.filter((v) => !v.active_assignment_id);
+  const busyVehicles = categoryVehicles.filter((v) => Boolean(v.active_assignment_id));
+  const categorySpaces = spaces.filter((s) => s.vehicle_category === form.vehicle_category);
+  const cityList = Array.from(new Set(['Lucknow', 'Kanpur', 'Delhi', 'Gurugram', ...cityPricing.map((p) => p.city)]));
+
+  const getSpacePriceLabel = (spaceName, cat) => {
+    const match = cityPricing.find(
+      (p) =>
+        p.city.toLowerCase() === String(form.city || '').toLowerCase() &&
+        p.vehicle_category === cat &&
+        p.ad_space.toLowerCase() === spaceName.toLowerCase()
+    );
+    const sp = spaces.find((s) => s.vehicle_category === cat && s.name.toLowerCase() === spaceName.toLowerCase());
+    const adv = match ? match.advertiser_price_per_day : sp?.default_advertiser_price_per_day;
+    return adv !== undefined ? `₹${adv}/d` : '';
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -192,12 +319,37 @@ export default function AdminAssignments() {
 
       <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <h3 className="card-title" style={{ margin: 0 }}>Advertisement Assignments & Cover Verification</h3>
+          <h3 className="card-title" style={{ margin: 0 }}>Advertisement Management & Vehicle Assignments</h3>
           <div style={{ fontSize: 12, color: '#64748b' }}>
-            One active ad per E-Rickshaw strictly enforced. Eligible un-assigned vehicles available: <strong>{eligibleVehicles.length}</strong>.
+            One shop/company per vehicle strictly enforced. Multiple spaces allowed per shop. Free approved vehicles: <strong>{allVehicles.filter((v) => v.approval_status === 'APPROVED' && !v.active_assignment_id).length}</strong>.
           </div>
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => setShowAssign(true)}>+ Assign Campaign to Vehicles</button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" className="btn" onClick={handleExpireOverdue}>Expire Overdue Ads</button>
+          <button type="button" className="btn btn-primary" onClick={() => setShowAssign(true)}>+ Create / Assign Advertisement</button>
+        </div>
+      </div>
+
+      {/* Filters */}
+      <div className="card" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', padding: 12 }}>
+        <select className="select" style={{ width: 'auto' }} value={filterCity} onChange={(e) => setFilterCity(e.target.value)}>
+          <option value="">All Cities</option>
+          {cityList.map((c) => <option key={c} value={c}>{c}</option>)}
+        </select>
+        <select className="select" style={{ width: 'auto' }} value={filterCategory} onChange={(e) => setFilterCategory(e.target.value)}>
+          <option value="">All Vehicle Categories</option>
+          <option value="E_RICKSHAW">E-Rickshaw</option>
+          <option value="TAXI_CAB">Taxi / Cab</option>
+        </select>
+        <select className="select" style={{ width: 'auto' }} value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
+          <option value="">All Statuses</option>
+          <option value="ACTIVE">ACTIVE</option>
+          <option value="PAUSED">PAUSED</option>
+          <option value="COMPLETED">COMPLETED</option>
+          <option value="STOPPED">STOPPED</option>
+          <option value="EXPIRED">EXPIRED</option>
+        </select>
+        <span style={{ fontSize: 12, color: '#64748b' }}>Showing {assignments.length} advertisement(s)</span>
       </div>
 
       <div className="table-wrap">
@@ -205,12 +357,12 @@ export default function AdminAssignments() {
           <thead>
             <tr>
               <th>Code</th>
-              <th>Client & Campaign</th>
-              <th>Vehicle & Partner</th>
-              <th>Dates</th>
-              <th>Rate & Earned</th>
+              <th>Shop / Campaign</th>
+              <th>Vehicle & Driver</th>
+              <th>Spaces & City</th>
+              <th>Validity & Progress</th>
+              <th>Advertiser & Driver ₹</th>
               <th>Status</th>
-              <th>Cover Verified</th>
               <th>GPS</th>
               <th>Actions</th>
             </tr>
@@ -220,31 +372,60 @@ export default function AdminAssignments() {
               <tr key={a.id}>
                 <td><strong>{a.assignment_code}</strong></td>
                 <td>
-                  <div style={{ fontWeight: 700 }}>{a.campaign_name}</div>
-                  <div style={{ fontSize: 11, color: '#64748b' }}>{a.client_name} · {a.creative_title}</div>
+                  <div style={{ fontWeight: 700 }}>{a.client_name}</div>
+                  <div style={{ fontSize: 11, color: '#475569' }}>{a.campaign_name} · {a.creative_title}</div>
                 </td>
                 <td>
                   <strong>{a.vehicle_code}</strong> ({a.registration_number})
-                  <div style={{ fontSize: 11, color: '#64748b' }}>{a.partner_name}</div>
+                  <div style={{ fontSize: 11, color: '#64748b' }}>
+                    {a.vehicle_category === 'TAXI_CAB' ? 'Taxi / Cab' : 'E-Rickshaw'} · {a.partner_name}
+                  </div>
+                </td>
+                <td style={{ fontSize: 11 }}>
+                  <div style={{ fontWeight: 600, marginBottom: 2 }}>{a.city || 'Lucknow'}</div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                    {(a.ad_spaces || []).map((sp) => (
+                      <span key={sp} className="badge badge-blue" style={{ fontSize: 10 }}>{sp}</span>
+                    ))}
+                  </div>
+                </td>
+                <td style={{ fontSize: 11 }}>
+                  <div>{formatDateTime(a.start_at)}</div>
+                  <div style={{ color: '#64748b' }}>→ {formatDateTime(a.actual_end_at || a.planned_end_at)}</div>
+                  <div style={{ marginTop: 2, fontWeight: 600 }}>
+                    {a.total_valid_days || 0}d total · {a.completed_days || 0}d done · {a.remaining_days || 0}d left
+                  </div>
                 </td>
                 <td style={{ fontSize: 12 }}>
-                  {formatDateTime(a.start_at)}
-                  <div style={{ color: '#64748b' }}>→ {formatDateTime(a.actual_end_at || a.planned_end_at)}</div>
+                  <div>Adv: <strong>{formatCurrency(a.advertiser_price_per_day)}/d</strong> ({formatCurrency(a.total_advertiser_price)})</div>
+                  <div style={{ color: '#15803d', fontSize: 11 }}>
+                    Driver: {formatCurrency(a.partner_daily_rate)}/d · Earned: {formatCurrency(a.earned_to_date ?? a.total_earned)}
+                  </div>
                 </td>
                 <td>
-                  {formatCurrency(a.partner_daily_rate)}/d
-                  <div style={{ fontSize: 11, color: '#15803d' }}>{a.eligible_days}d · {formatCurrency(a.total_earned)}</div>
-                </td>
-                <td><AssignmentStatusBadge status={a.status} /></td>
-                <td>
-                  {a.physical_verified ? <span className="badge badge-green">Verified</span> : <span className="badge badge-amber">Pending Photo</span>}
+                  <AssignmentStatusBadge status={a.status} />
+                  <div style={{ marginTop: 4 }}>
+                    {a.physical_verified ? <span className="badge badge-green">Cover Verified</span> : <span className="badge badge-amber">Pending Photo</span>}
+                  </div>
                 </td>
                 <td><GpsFreshnessBadge freshness={a.gps_freshness} showTime={false} /></td>
                 <td>
                   <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                     <button type="button" className="btn btn-sm" onClick={() => openHistory(a.id)}>History</button>
                     {['ACTIVE', 'PAUSED'].includes(a.status) && (
-                      <button type="button" className="btn btn-sm" onClick={() => setVerifyModal(a)}>Verify Cover</button>
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setEditSpacesModal(a);
+                            setEditSpacesSelection(a.ad_spaces || []);
+                          }}
+                        >
+                          Spaces
+                        </button>
+                        <button type="button" className="btn btn-sm" onClick={() => setVerifyModal(a)}>Verify Cover</button>
+                      </>
                     )}
                     {a.status === 'ACTIVE' && (
                       <>
@@ -269,17 +450,17 @@ export default function AdminAssignments() {
 
       {showAssign && (
         <div className="modal-backdrop">
-          <div className="modal-box" style={{ maxWidth: 760 }}>
+          <div className="modal-box" style={{ maxWidth: 820 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-              <h3 style={{ margin: 0 }}>Assign Campaign: Client → Campaign → Creative → Vehicles</h3>
+              <h3 style={{ margin: 0 }}>Create Advertisement & Assign Vehicle</h3>
               <button type="button" className="btn btn-sm" onClick={() => setShowAssign(false)}>Close</button>
             </div>
             <form onSubmit={handleAssignSubmit}>
               <div className="grid-3">
                 <div className="field">
-                  <label>1. Client *</label>
+                  <label>1. Shop / Company *</label>
                   <select className="select" required value={form.client_id} onChange={(e) => setForm({ ...form, client_id: e.target.value, campaign_id: '', creative_id: '' })}>
-                    <option value="">Select client...</option>
+                    <option value="">Select shop / client...</option>
                     {clients.filter((c) => c.status === 'ACTIVE').map((cl) => (
                       <option key={cl.id} value={cl.id}>{cl.company_name}</option>
                     ))}
@@ -306,10 +487,82 @@ export default function AdminAssignments() {
               </div>
 
               <div className="grid-3">
-                <div className="field"><label>Start Date/Time *</label><input className="input" type="datetime-local" required value={form.start_at} onChange={(e) => setForm({ ...form, start_at: e.target.value })} /></div>
-                <div className="field"><label>Planned End Date/Time *</label><input className="input" type="datetime-local" required value={form.planned_end_at} onChange={(e) => setForm({ ...form, planned_end_at: e.target.value })} /></div>
-                <div className="field"><label>Partner Daily Rate (₹)</label><input className="input" type="number" required value={form.partner_daily_rate} onChange={(e) => setForm({ ...form, partner_daily_rate: e.target.value })} /></div>
+                <div className="field">
+                  <label>4. City *</label>
+                  <input className="input" list="asn-city-list" required value={form.city} onChange={(e) => setForm({ ...form, city: e.target.value })} />
+                  <datalist id="asn-city-list">
+                    {cityList.map((c) => <option key={c} value={c} />)}
+                  </datalist>
+                </div>
+                <div className="field">
+                  <label>5. Vehicle Category *</label>
+                  <select
+                    className="select"
+                    value={form.vehicle_category}
+                    onChange={(e) => setForm({
+                      ...form,
+                      vehicle_category: e.target.value,
+                      ad_spaces: DEFAULT_SPACES[e.target.value] || [],
+                      vehicle_ids: []
+                    })}
+                  >
+                    <option value="E_RICKSHAW">E-Rickshaw</option>
+                    <option value="TAXI_CAB">Taxi / Cab</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Package Option</label>
+                  <select className="select" value={form.package_type} onChange={(e) => setForm({ ...form, package_type: e.target.value })}>
+                    <option value="DAILY">Daily Pricing</option>
+                    <option value="MONTHLY">Monthly Package</option>
+                    <option value="QUARTERLY">3-Month Package</option>
+                    <option value="HALF_YEARLY">6-Month Package</option>
+                  </select>
+                </div>
               </div>
+
+              <div className="field">
+                <label>6. Select Advertisement Spaces (Single Shop Can Book Multiple Spaces)</label>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {categorySpaces.map((sp) => {
+                    const checked = form.ad_spaces.includes(sp.name);
+                    return (
+                      <label key={sp.id} style={{
+                        display: 'flex', alignItems: 'center', gap: 6, fontSize: 12,
+                        padding: '7px 10px', borderRadius: 8, cursor: 'pointer',
+                        border: `1px solid ${checked ? '#2563eb' : '#cbd5e1'}`,
+                        background: checked ? '#eff6ff' : '#f8fafc'
+                      }}>
+                        <input type="checkbox" checked={checked} onChange={() => toggleFormSpace(sp.name)} />
+                        <span><strong>{sp.name}</strong> ({getSpacePriceLabel(sp.name, form.vehicle_category)})</span>
+                      </label>
+                    );
+                  })}
+                  {form.vehicle_category === 'E_RICKSHAW' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setForm((f) => ({ ...f, ad_spaces: categorySpaces.map((s) => s.name) }))}
+                    >
+                      Select All 4 Spaces (₹200/day)
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid-4" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', display: 'grid', gap: 10 }}>
+                <div className="field"><label>Start Date *</label><input className="input" type="date" required value={form.start_at} onChange={(e) => setForm({ ...form, start_at: e.target.value })} /></div>
+                <div className="field"><label>End Date *</label><input className="input" type="date" required value={form.planned_end_at} onChange={(e) => setForm({ ...form, planned_end_at: e.target.value })} /></div>
+                <div className="field"><label>Advertiser ₹/Day (Auto)</label><input className="input" type="number" placeholder={pricingPreview ? String(pricingPreview.advertiser_price_per_day) : 'Auto'} value={form.advertiser_price_per_day} onChange={(e) => setForm({ ...form, advertiser_price_per_day: e.target.value })} /></div>
+                <div className="field"><label>Driver ₹/Day (Auto)</label><input className="input" type="number" placeholder={pricingPreview ? String(pricingPreview.driver_payment_per_day) : 'Auto'} value={form.partner_daily_rate} onChange={(e) => setForm({ ...form, partner_daily_rate: e.target.value })} /></div>
+              </div>
+
+              {pricingPreview && (
+                <div className="alert-banner alert-info" style={{ fontSize: 12, marginBottom: 12 }}>
+                  <strong>Calculated Summary ({form.city}):</strong>{' '}
+                  {pricingPreview.total_valid_days} Valid Days · Advertiser: <strong>{formatCurrency(pricingPreview.advertiser_price_per_day)}/day</strong> (Total <strong>{formatCurrency(pricingPreview.total_advertiser_price)}</strong>) · Driver: <strong>{formatCurrency(pricingPreview.driver_payment_per_day)}/day</strong> (Total <strong>{formatCurrency(pricingPreview.total_driver_earning)}</strong>)
+                </div>
+              )}
 
               <div className="grid-2">
                 <div className="field">
@@ -324,26 +577,79 @@ export default function AdminAssignments() {
               </div>
 
               <div className="field">
-                <label>4. Select Eligible Vehicles ({form.vehicle_ids.length} selected of {eligibleVehicles.length} free)</label>
-                {eligibleVehicles.length === 0 ? (
+                <label>7. Assign {form.vehicle_category === 'TAXI_CAB' ? 'Taxi / Cab' : 'E-Rickshaw'} ({form.vehicle_ids.length} selected · {eligibleFreeVehicles.length} available)</label>
+                {eligibleFreeVehicles.length === 0 ? (
                   <div className="alert-banner alert-info" style={{ margin: 0 }}>
-                    No idle approved vehicles available. Stop/complete an existing assignment or approve a pending partner.
+                    No free approved vehicles in category {form.vehicle_category}. Expire, complete, or stop an active ad first.
                   </div>
                 ) : (
-                  <div style={{ maxHeight: 170, overflowY: 'auto', border: '1px solid #cbd5e1', borderRadius: 8, padding: 8, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 6 }}>
-                    {eligibleVehicles.map((v) => (
+                  <div style={{ maxHeight: 165, overflowY: 'auto', border: '1px solid #cbd5e1', borderRadius: 8, padding: 8, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))', gap: 6 }}>
+                    {eligibleFreeVehicles.map((v) => (
                       <label key={v.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, padding: 6, borderRadius: 6, background: form.vehicle_ids.includes(v.id) ? '#eff6ff' : '#f8fafc', cursor: 'pointer' }}>
                         <input type="checkbox" checked={form.vehicle_ids.includes(v.id)} onChange={() => toggleVehicleSelection(v.id)} />
-                        <span><strong>{v.vehicle_code}</strong> ({v.registration_number}) · {v.operating_zone}</span>
+                        <span>
+                          <strong>{v.vehicle_code}</strong> ({v.registration_number})
+                          <div style={{ fontSize: 10, color: '#64748b' }}>{v.partner_name} · {v.city}</div>
+                        </span>
                       </label>
                     ))}
+                  </div>
+                )}
+                {busyVehicles.length > 0 && (
+                  <div style={{ fontSize: 11, color: '#64748b', marginTop: 6 }}>
+                    Busy vehicles (blocked from second shop):{' '}
+                    {busyVehicles.slice(0, 4).map((bv) => `${bv.vehicle_code} (${bv.active_client_name || 'Active'})`).join(', ')}
+                    {busyVehicles.length > 4 ? ` +${busyVehicles.length - 4} more` : ''}
                   </div>
                 )}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button type="button" className="btn" onClick={() => setShowAssign(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={form.vehicle_ids.length === 0}>Assign Selected Vehicles</button>
+                <button type="submit" className="btn btn-primary" disabled={form.vehicle_ids.length === 0 || form.ad_spaces.length === 0}>
+                  Confirm & Assign Advertisement
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {editSpacesModal && (
+        <div className="modal-backdrop">
+          <div className="modal-box">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>Update Ad Spaces — {editSpacesModal.vehicle_code}</h3>
+              <button type="button" className="btn btn-sm" onClick={() => setEditSpacesModal(null)}>Close</button>
+            </div>
+            <p style={{ fontSize: 12, color: '#475569' }}>
+              Active Shop/Company: <strong>{editSpacesModal.client_name}</strong> ({editSpacesModal.assignment_code}). Only this shop&apos;s spaces can run on this vehicle.
+            </p>
+            <form onSubmit={handleUpdateSpacesSubmit}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
+                {spaces
+                  .filter((s) => s.vehicle_category === (editSpacesModal.vehicle_category || 'E_RICKSHAW'))
+                  .map((sp) => {
+                    const checked = editSpacesSelection.includes(sp.name);
+                    return (
+                      <label key={sp.id} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '7px 10px', borderRadius: 8, border: '1px solid #cbd5e1', background: checked ? '#eff6ff' : '#f8fafc', fontSize: 12, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setEditSpacesSelection((prev) =>
+                              prev.includes(sp.name) ? prev.filter((x) => x !== sp.name) : [...prev, sp.name]
+                            )
+                          }
+                        />
+                        <span>{sp.name}</span>
+                      </label>
+                    );
+                  })}
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn" onClick={() => setEditSpacesModal(null)}>Cancel</button>
+                <button type="submit" className="btn btn-primary" disabled={editSpacesSelection.length === 0}>Save Spaces</button>
               </div>
             </form>
           </div>

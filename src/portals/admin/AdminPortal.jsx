@@ -5,6 +5,7 @@ import AdminClients from './AdminClients';
 import AdminCampaigns from './AdminCampaigns';
 import AdminPartnersVehicles from './AdminPartnersVehicles';
 import AdminAssignments from './AdminAssignments';
+import AdminPricing from './AdminPricing';
 import { AdminFinance, AdminSettingsAudit, AdminSupport } from './AdminFinanceSupport';
 
 export default function AdminPortal({ onSwitchPortal }) {
@@ -123,6 +124,7 @@ export default function AdminPortal({ onSwitchPortal }) {
     { id: 'campaigns', label: 'Campaigns & Creatives', show: can('campaigns:read') },
     { id: 'partners', label: 'Partners & Onboarding', show: can('partners:read') },
     { id: 'vehicles', label: 'Fleet & GPS Map', show: can('vehicles:read') },
+    { id: 'pricing', label: 'City Pricing & Spaces', show: can('campaigns:read') },
     { id: 'assignments', label: 'Ad Assignments', show: can('assignments:read') },
     { id: 'support', label: 'Support & Ad Requests', show: can('support:read') },
     { id: 'finance', label: 'Earnings & Billing', show: can('finance:read') },
@@ -174,6 +176,7 @@ export default function AdminPortal({ onSwitchPortal }) {
           {activeTab === 'campaigns' && <AdminCampaigns />}
           {activeTab === 'partners' && <AdminPartnersVehicles mode="partners" />}
           {activeTab === 'vehicles' && <AdminPartnersVehicles mode="vehicles" />}
+          {activeTab === 'pricing' && <AdminPricing />}
           {activeTab === 'assignments' && <AdminAssignments />}
           {activeTab === 'support' && <AdminSupport />}
           {activeTab === 'finance' && <AdminFinance />}
